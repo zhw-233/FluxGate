@@ -332,8 +332,8 @@ class LockstepGate:
             if not done:
                 self.timed_out = True
                 return "timeout"
-            # Disconnect takes strict precedence if EOF and ACK complete in the same turn.
-            if eof_task in done and not eof_task.cancelled():
+            # Disconnect takes strict precedence if EOF arrived before, with, or during cleanup.
+            if (eof_task in done and not eof_task.cancelled()) or reader.at_eof():
                 self.abandoned = True
                 return "disconnected"
             if ack_task in done and not ack_task.cancelled():
@@ -1414,7 +1414,9 @@ class MockUpstreamServer:
         params: ScenarioParams,
     ) -> None:
         gate_id = params.get_str("x-mock-lockstep-id", "lockstep_id", "default") or "default"
-        event_count = params.get_int("x-mock-events", "events", 5, minimum=1)
+        event_count = params.get_int(
+            "x-mock-events", "events", 5, minimum=1, maximum=100000
+        )
         step_timeout_ms = params.get_float(
             "x-mock-step-timeout-ms", "step_timeout_ms", 5000.0, minimum=10.0
         )
@@ -1426,6 +1428,9 @@ class MockUpstreamServer:
             await channel.drain()
 
             for seq in range(event_count):
+                if reader.at_eof():
+                    gate.abandoned = True
+                    return
                 event_json = make_openai_chunk_json(
                     content=f"lockstep-{seq}",
                     role="assistant" if seq == 0 else None,
@@ -1438,9 +1443,14 @@ class MockUpstreamServer:
                 await channel.drain()
 
                 outcome = await gate.wait_ack(seq, step_timeout_s, reader)
-                if outcome != "acked":
+                if outcome != "acked" or reader.at_eof():
+                    if outcome == "acked":
+                        gate.abandoned = True
                     return
 
+            if reader.at_eof():
+                gate.abandoned = True
+                return
             channel.write(encode_http_chunk(b"data: [DONE]\n\n"))
             channel.write(FINAL_HTTP_CHUNK)
             await channel.drain()
@@ -1459,8 +1469,12 @@ class MockUpstreamServer:
         params: ScenarioParams,
     ) -> None:
         seed = params.get_int("x-mock-seed", "seed", 42)
-        min_chunk = params.get_int("x-mock-min-chunk", "min_chunk", 1, minimum=1)
-        max_chunk = params.get_int("x-mock-max-chunk", "max_chunk", 7, minimum=min_chunk)
+        min_chunk = params.get_int(
+            "x-mock-min-chunk", "min_chunk", 1, minimum=1, maximum=65536
+        )
+        max_chunk = params.get_int(
+            "x-mock-max-chunk", "max_chunk", 7, minimum=min_chunk, maximum=65536
+        )
         delay_ms = params.get_float("x-mock-delay-ms", "delay_ms", 0.5, minimum=0.0)
 
         slices = build_fragmented_wire_writes(
@@ -1479,10 +1493,18 @@ class MockUpstreamServer:
         params: ScenarioParams,
     ) -> None:
         total_bytes = params.get_int(
-            "x-mock-total-bytes", "total_bytes", 9 * 1024 * 1024, minimum=1024
+            "x-mock-total-bytes",
+            "total_bytes",
+            9 * 1024 * 1024,
+            minimum=1024,
+            maximum=256 * 1024 * 1024,
         )
         event_payload_bytes = params.get_int(
-            "x-mock-event-payload-bytes", "event_payload_bytes", 4096, minimum=64
+            "x-mock-event-payload-bytes",
+            "event_payload_bytes",
+            4096,
+            minimum=64,
+            maximum=4 * 1024 * 1024,
         )
 
         channel.write(self._sse_chunked_headers())
@@ -1528,8 +1550,16 @@ class MockUpstreamServer:
         model: str,
         params: ScenarioParams,
     ) -> None:
-        event_bytes = params.get_int("x-mock-event-bytes", "event_bytes", 70000, minimum=18)
-        prefix_events = params.get_int("x-mock-prefix-events", "prefix_events", 0, minimum=0)
+        event_bytes = params.get_int(
+            "x-mock-event-bytes",
+            "event_bytes",
+            70000,
+            minimum=18,
+            maximum=16 * 1024 * 1024,
+        )
+        prefix_events = params.get_int(
+            "x-mock-prefix-events", "prefix_events", 0, minimum=0, maximum=10000
+        )
         terminate = params.get_bool("x-mock-terminate", "terminate", False)
         abort_http = params.get_bool("x-mock-abort-http", "abort_http", False)
 
@@ -1582,7 +1612,11 @@ class MockUpstreamServer:
         params: ScenarioParams,
     ) -> None:
         header_bytes = params.get_int(
-            "x-mock-header-bytes", "header_bytes", 16385, minimum=153
+            "x-mock-header-bytes",
+            "header_bytes",
+            16385,
+            minimum=153,
+            maximum=4 * 1024 * 1024,
         )
         fragmented = params.get_bool("x-mock-fragmented", "fragmented", True)
         seed = params.get_int("x-mock-seed", "seed", 7)
@@ -1635,6 +1669,7 @@ class MockUpstreamServer:
             "error_body_bytes",
             default_body_bytes,
             minimum=0,
+            maximum=16 * 1024 * 1024,
         )
 
         if body_bytes_target is not None:
@@ -1711,7 +1746,9 @@ class MockUpstreamServer:
         model: str,
         params: ScenarioParams,
     ) -> None:
-        interim_count = params.get_int("x-mock-interim-count", "interim_count", 1, minimum=1)
+        interim_count = params.get_int(
+            "x-mock-interim-count", "interim_count", 1, minimum=1, maximum=1000
+        )
         interim_status = params.get_int(
             "x-mock-interim-status", "interim_status", 103, minimum=100, maximum=199
         )
@@ -1789,7 +1826,9 @@ class MockUpstreamServer:
         model: str,
         params: ScenarioParams,
     ) -> None:
-        event_count = params.get_int("x-mock-events", "events", 2, minimum=1)
+        event_count = params.get_int(
+            "x-mock-events", "events", 2, minimum=1, maximum=100000
+        )
         delay_ms = params.get_float("x-mock-delay-ms", "delay_ms", 5.0, minimum=0.0)
 
         channel.write(self._sse_chunked_headers())

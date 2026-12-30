@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.mock_upstream.server import (  # noqa: E402
+    LockstepGate,
     MockUpstreamServer,
     build_fragmented_http_chunks,
     build_fragmented_wire_writes,
@@ -378,6 +379,43 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             (
                 {"Content-Type": "application/json"},
                 json.dumps({"model": "mock-error-999"}).encode("utf-8"),
+            ),
+            # Huge allocation size parameters must return pre-commit 400 (NB6).
+            (
+                {"Content-Type": "application/json"},
+                json.dumps(
+                    {
+                        "model": "mock-error-500",
+                        "mock": {"error_body_bytes": 10**400},
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                {"Content-Type": "application/json"},
+                json.dumps(
+                    {
+                        "model": "mock-large-stream",
+                        "mock": {"event_payload_bytes": 10**400},
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                {"Content-Type": "application/json"},
+                json.dumps(
+                    {
+                        "model": "mock-oversized-header",
+                        "mock": {"header_bytes": 10**400},
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                {"Content-Type": "application/json"},
+                json.dumps(
+                    {
+                        "model": "mock-oversized-event",
+                        "mock": {"event_bytes": 10**400},
+                    }
+                ).encode("utf-8"),
             ),
         ]
         for hdrs, body in bad_scenario_requests:
@@ -750,6 +788,70 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(b"[DONE]", rem)
         finally:
             await c.close()
+
+    async def test_lockstep_eof_during_ack_cleanup_aborts_without_advancing(self) -> None:
+        # B4 deterministic unit regression: feed EOF while eof_task cancellation cleanup
+        # is in progress after ack_task already won FIRST_COMPLETED.
+        reader = asyncio.StreamReader()
+        gate = LockstepGate(generation=1, active=True)
+        gate.register_sent(0)
+
+        wait_task = asyncio.create_task(gate.wait_ack(0, 2.0, reader))
+        await asyncio.sleep(0)  # Let wait_ack start both ack_task and eof_task.
+        gate.ack(0, 1)
+        reader.feed_eof()
+
+        outcome = await asyncio.wait_for(wait_task, timeout=1.0)
+        self.assertEqual(outcome, "disconnected")
+        self.assertTrue(gate.abandoned)
+
+        # B4 real TCP regression: send ACK via HTTP, yield 5 loop ticks, then write_eof
+        # on both 1-event and 2-event streams (Codex reproduction ordering).
+        for events in (1, 2):
+            saw_abandoned = 0
+            for trial in range(10):
+                gate_id = f"gate-cleanup-eof-{events}-{trial}"
+                c = await self._open_lockstep(gate_id, events=events, step_timeout_ms=2000.0)
+                try:
+                    self.assertTrue(
+                        (await c.read_until(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
+                    )
+                    ev0 = await c.read_one_http_chunk()
+                    parsed = json.loads(ev0.decode("utf-8")[len("data: ") : -2])
+                    gen, _ = parse_lockstep_chunk_id(parsed["id"])
+
+                    ack_task = asyncio.create_task(
+                        raw_request(
+                            self.host,
+                            self.port,
+                            "POST",
+                            "/_control/lockstep/ack",
+                            headers={"Content-Type": "application/json"},
+                            body=json.dumps(
+                                {"id": gate_id, "generation": gen, "seq": 0}
+                            ).encode("utf-8"),
+                        )
+                    )
+                    for _ in range(5):
+                        await asyncio.sleep(0)
+                    c.writer.write_eof()
+                    await ack_task
+                    rem = await asyncio.wait_for(c.reader.read(4096), timeout=1.0)
+                    st = self.server.get_lockstep_status(gate_id)
+                    if st["abandoned"]:
+                        saw_abandoned += 1
+                        self.assertNotIn(b"[DONE]", rem)
+                        self.assertNotIn(b"lockstep-1", rem)
+                        self.assertFalse(st["completed"])
+                    else:
+                        self.assertTrue(st["completed"])
+                finally:
+                    await c.close()
+            self.assertGreater(
+                saw_abandoned,
+                0,
+                f"expected EOF-during-cleanup to abort at least one {events}-event trial",
+            )
 
     async def test_lockstep_timeout_aborts_without_final_chunk(self) -> None:
         gate_id = "gate-timeout"
