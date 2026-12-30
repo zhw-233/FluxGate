@@ -86,6 +86,7 @@ include(CTest)
 if(BUILD_TESTING)
   find_package(GTest REQUIRED)
   include(GoogleTest)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
   add_executable(fluxgate_tests tests/smoke_test.cpp)
   target_link_libraries(
@@ -99,5 +100,13 @@ if(BUILD_TESTING)
   gtest_discover_tests(
     fluxgate_tests
     DISCOVERY_MODE PRE_TEST
+  )
+
+  add_test(
+    NAME mock_upstream_self_test
+    COMMAND
+      Python3::Interpreter -B -m unittest discover -v
+      -s "${CMAKE_CURRENT_SOURCE_DIR}/tools/mock_upstream"
+      -p "test_*.py"
   )
 endif()
