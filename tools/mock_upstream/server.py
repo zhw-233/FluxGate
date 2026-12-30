@@ -23,7 +23,6 @@ import sys
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-
 HTTP_STATUS_REASONS: dict[int, str] = {
     100: "Continue",
     102: "Processing",
@@ -96,10 +95,10 @@ class ScenarioParams:
     """
 
     def __init__(
-        self,
-        req: HttpRequest,
-        body_mock: dict[str, Any],
-        control_override: dict[str, Any],
+            self,
+            req: HttpRequest,
+            body_mock: dict[str, Any],
+            control_override: dict[str, Any],
     ) -> None:
         self._req = req
         self._body_mock = body_mock
@@ -116,7 +115,7 @@ class ScenarioParams:
         return False, None
 
     def get_str(
-        self, header_name: str, key: str, default: str | None = None
+            self, header_name: str, key: str, default: str | None = None
     ) -> str | None:
         found, raw = self._raw_lookup(header_name, key)
         if not found:
@@ -126,13 +125,13 @@ class ScenarioParams:
         return raw
 
     def get_int(
-        self,
-        header_name: str,
-        key: str,
-        default: int,
-        *,
-        minimum: int | None = None,
-        maximum: int | None = None,
+            self,
+            header_name: str,
+            key: str,
+            default: int,
+            *,
+            minimum: int | None = None,
+            maximum: int | None = None,
     ) -> int:
         found, raw = self._raw_lookup(header_name, key)
         if not found:
@@ -156,13 +155,13 @@ class ScenarioParams:
         return value
 
     def get_optional_int(
-        self,
-        header_name: str,
-        key: str,
-        default: int | None = None,
-        *,
-        minimum: int | None = None,
-        maximum: int | None = None,
+            self,
+            header_name: str,
+            key: str,
+            default: int | None = None,
+            *,
+            minimum: int | None = None,
+            maximum: int | None = None,
     ) -> int | None:
         found, _ = self._raw_lookup(header_name, key)
         if not found:
@@ -175,12 +174,12 @@ class ScenarioParams:
         return self.get_int(header_name, key, 0, minimum=minimum, maximum=maximum)
 
     def get_float(
-        self,
-        header_name: str,
-        key: str,
-        default: float,
-        *,
-        minimum: float | None = None,
+            self,
+            header_name: str,
+            key: str,
+            default: float,
+            *,
+            minimum: float | None = None,
     ) -> float:
         found, raw = self._raw_lookup(header_name, key)
         if not found:
@@ -249,7 +248,7 @@ class ResponseChannel:
             self._writer.close()
 
     async def close_bounded(
-        self, *, force_abort: bool = False, timeout_s: float = 1.0
+            self, *, force_abort: bool = False, timeout_s: float = 1.0
     ) -> None:
         if force_abort:
             self.abort()
@@ -298,10 +297,10 @@ class LockstepGate:
         ev.set()
 
     async def wait_ack(
-        self,
-        seq: int,
-        timeout_s: float,
-        reader: asyncio.StreamReader,
+            self,
+            seq: int,
+            timeout_s: float,
+            reader: asyncio.StreamReader,
     ) -> str:
         """Wait for seq ACK while also observing peer disconnect.
 
@@ -418,13 +417,13 @@ def set_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
 
 
 def make_openai_chunk_json(
-    *,
-    content: str | None = None,
-    role: str | None = None,
-    finish_reason: str | None = None,
-    model: str = "mock-model",
-    chunk_id: str = "chatcmpl-mock",
-    created: int = 1700000000,
+        *,
+        content: str | None = None,
+        role: str | None = None,
+        finish_reason: str | None = None,
+        model: str = "mock-model",
+        chunk_id: str = "chatcmpl-mock",
+        created: int = 1700000000,
 ) -> str:
     delta: dict[str, Any] = {}
     if role is not None:
@@ -448,10 +447,10 @@ def make_openai_chunk_json(
 
 
 def build_exact_size_headers(
-    target_bytes: int,
-    *,
-    status_code: int = 200,
-    extra_headers: list[tuple[str, str]] | None = None,
+        target_bytes: int,
+        *,
+        status_code: int = 200,
+        extra_headers: list[tuple[str, str]] | None = None,
 ) -> bytes:
     """Build an HTTP/1.1 header block whose exact raw wire byte length equals target_bytes.
 
@@ -520,51 +519,51 @@ def build_exact_size_json_error(target_bytes: int, status_code: int) -> bytes:
 def build_fragmented_sse_events(model: str = "mock-fragmented") -> list[bytes]:
     """Deterministic SSE events exercising ASCII, 2/3/4-byte UTF-8, and mixed delimiters."""
     ev0 = (
-        "data: "
-        + make_openai_chunk_json(
-            role="assistant", content="", model=model, chunk_id="chatcmpl-frag-0"
-        )
-        + "\r\n\r\n"
+            "data: "
+            + make_openai_chunk_json(
+        role="assistant", content="", model=model, chunk_id="chatcmpl-frag-0"
+    )
+            + "\r\n\r\n"
     ).encode("utf-8")
     ev1 = (
-        "data: "
-        + make_openai_chunk_json(
-            content="café-αβγ-", model=model, chunk_id="chatcmpl-frag-1"
-        )
-        + "\n\n"
+            "data: "
+            + make_openai_chunk_json(
+        content="café-αβγ-", model=model, chunk_id="chatcmpl-frag-1"
+    )
+            + "\n\n"
     ).encode("utf-8")
     ev2 = (
-        "data: "
-        + make_openai_chunk_json(
-            content="你好世界-", model=model, chunk_id="chatcmpl-frag-2"
-        )
-        + "\r\r"
+            "data: "
+            + make_openai_chunk_json(
+        content="你好世界-", model=model, chunk_id="chatcmpl-frag-2"
+    )
+            + "\r\r"
     ).encode("utf-8")
     ev3 = (
-        "data: "
-        + make_openai_chunk_json(
-            content="🚀🎉-done", model=model, chunk_id="chatcmpl-frag-3"
-        )
-        + "\r\n\r\n"
+            "data: "
+            + make_openai_chunk_json(
+        content="🚀🎉-done", model=model, chunk_id="chatcmpl-frag-3"
+    )
+            + "\r\n\r\n"
     ).encode("utf-8")
     ev4 = (
-        "data: "
-        + make_openai_chunk_json(
-            finish_reason="stop", model=model, chunk_id="chatcmpl-frag-4"
-        )
-        + "\r\n\r\n"
+            "data: "
+            + make_openai_chunk_json(
+        finish_reason="stop", model=model, chunk_id="chatcmpl-frag-4"
+    )
+            + "\r\n\r\n"
     ).encode("utf-8")
     ev5 = b"data: [DONE]\n\n"
     return [ev0, ev1, ev2, ev3, ev4, ev5]
 
 
 def slice_with_mandatory_splits(
-    data: bytes,
-    mandatory_offsets: set[int],
-    *,
-    seed: int,
-    min_step: int,
-    max_step: int,
+        data: bytes,
+        mandatory_offsets: set[int],
+        *,
+        seed: int,
+        min_step: int,
+        max_step: int,
 ) -> list[bytes]:
     """Slice `data` into deterministic chunks while guaranteeing every offset in mandatory_offsets."""
     total = len(data)
@@ -585,9 +584,9 @@ def slice_with_mandatory_splits(
 
 
 def build_fragmented_http_chunks(
-    model: str,
-    *,
-    seed: int,
+        model: str,
+        *,
+        seed: int,
 ) -> tuple[list[bytes], set[int]]:
     """Build deterministic HTTP chunk payloads that are guaranteed to split UTF-8 and SSE delimiters.
 
@@ -598,11 +597,11 @@ def build_fragmented_http_chunks(
 
     # Guaranteed splits inside 2-byte, 3-byte, and 4-byte UTF-8 sequences.
     for token, inner_offset in (
-        ("é".encode("utf-8"), 1),       # 2-byte UTF-8 (split 1 | 1)
-        ("你".encode("utf-8"), 1),      # 3-byte UTF-8 (split 1 | 2)
-        ("界".encode("utf-8"), 2),      # 3-byte UTF-8 (split 2 | 1)
-        ("🚀".encode("utf-8"), 2),      # 4-byte UTF-8 (split 2 | 2)
-        ("🎉".encode("utf-8"), 1),      # 4-byte UTF-8 (split 1 | 3)
+            ("é".encode("utf-8"), 1),  # 2-byte UTF-8 (split 1 | 1)
+            ("你".encode("utf-8"), 1),  # 3-byte UTF-8 (split 1 | 2)
+            ("界".encode("utf-8"), 2),  # 3-byte UTF-8 (split 2 | 1)
+            ("🚀".encode("utf-8"), 2),  # 4-byte UTF-8 (split 2 | 2)
+            ("🎉".encode("utf-8"), 1),  # 4-byte UTF-8 (split 1 | 3)
     ):
         idx = sse_stream.find(token)
         if idx != -1:
@@ -610,10 +609,10 @@ def build_fragmented_http_chunks(
 
     # Guaranteed splits inside \r\n\r\n, \n\n, and \r\r event delimiters.
     for delim, inner_offset in (
-        (b"\r\n\r\n", 1),   # \r | \n\r\n
-        (b"\r\n\r\n", 3),   # \r\n\r | \n
-        (b"\n\n", 1),       # \n | \n
-        (b"\r\r", 1),       # \r | \r
+            (b"\r\n\r\n", 1),  # \r | \n\r\n
+            (b"\r\n\r\n", 3),  # \r\n\r | \n
+            (b"\n\n", 1),  # \n | \n
+            (b"\r\r", 1),  # \r | \r
     ):
         idx = sse_stream.find(delim)
         if idx != -1:
@@ -630,12 +629,12 @@ def build_fragmented_http_chunks(
 
 
 def build_fragmented_wire_writes(
-    headers: bytes,
-    model: str,
-    *,
-    seed: int,
-    min_chunk: int,
-    max_chunk: int,
+        headers: bytes,
+        model: str,
+        *,
+        seed: int,
+        min_chunk: int,
+        max_chunk: int,
 ) -> list[bytes]:
     """Build deterministic wire write slices guaranteeing splits across headers, framing, UTF-8, and delimiters."""
     http_payloads, mandatory_sse_cuts = build_fragmented_http_chunks(model, seed=seed)
@@ -690,11 +689,11 @@ def build_multiline_sse_events(model: str = "mock-multiline_data") -> list[bytes
             "\r\n"
         ).encode("utf-8"),
         (
-            "data: "
-            + make_openai_chunk_json(
-                content="cr-terminated", model=model, chunk_id="chatcmpl-multi-cr"
-            )
-            + "\r\r"
+                "data: "
+                + make_openai_chunk_json(
+            content="cr-terminated", model=model, chunk_id="chatcmpl-multi-cr"
+        )
+                + "\r\r"
         ).encode("utf-8"),
         b"data: [DONE]\n\n",
     ]
@@ -825,11 +824,11 @@ async def read_http_request(reader: asyncio.StreamReader) -> HttpRequest | None:
 
 
 async def write_json_response(
-    channel: ResponseChannel,
-    status_code: int,
-    payload: Any,
-    *,
-    extra_headers: list[tuple[str, str]] | None = None,
+        channel: ResponseChannel,
+        status_code: int,
+        payload: Any,
+        *,
+        extra_headers: list[tuple[str, str]] | None = None,
 ) -> None:
     body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     headers = [
@@ -847,10 +846,10 @@ async def write_json_response(
 
 
 async def write_slices(
-    channel: ResponseChannel,
-    slices: list[bytes],
-    *,
-    delay_ms: float,
+        channel: ResponseChannel,
+        slices: list[bytes],
+        *,
+        delay_ms: float,
 ) -> None:
     delay_s = delay_ms / 1000.0
     last_idx = len(slices) - 1
@@ -1003,9 +1002,9 @@ class MockUpstreamServer:
                 if gate.owner_channel is not None:
                     gate.owner_channel.abort()
                 if (
-                    gate.owner_task is not None
-                    and gate.owner_task is not current_task
-                    and not gate.owner_task.done()
+                        gate.owner_task is not None
+                        and gate.owner_task is not current_task
+                        and not gate.owner_task.done()
                 ):
                     gate.owner_task.cancel()
                     owner_tasks.append(gate.owner_task)
@@ -1028,7 +1027,7 @@ class MockUpstreamServer:
         return gate.to_dict(gate_id)
 
     def _acquire_exclusive_lockstep_gate(
-        self, gate_id: str, channel: ResponseChannel
+            self, gate_id: str, channel: ResponseChannel
     ) -> LockstepGate:
         existing = self._lockstep_gates.get(gate_id)
         if existing is not None and existing.active:
@@ -1046,7 +1045,7 @@ class MockUpstreamServer:
         return gate
 
     def _spawn_connection(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+            self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         # Synchronously reject connections accepted during shutdown so stop()
         # never returns while late connection callbacks remain live.
@@ -1074,7 +1073,7 @@ class MockUpstreamServer:
         task.add_done_callback(_cleanup_done)
 
     async def _handle_connection(
-        self, reader: asyncio.StreamReader, channel: ResponseChannel
+            self, reader: asyncio.StreamReader, channel: ResponseChannel
     ) -> None:
         force_abort = False
         try:
@@ -1084,11 +1083,11 @@ class MockUpstreamServer:
                 return
             await self._dispatch(req, reader, channel)
         except (
-            EOFError,
-            BrokenPipeError,
-            ConnectionResetError,
-            ConnectionAbortedError,
-            asyncio.CancelledError,
+                EOFError,
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                asyncio.CancelledError,
         ):
             force_abort = True
         except LockstepConflictError as exc:
@@ -1120,10 +1119,10 @@ class MockUpstreamServer:
             await channel.close_bounded(force_abort=force_abort or self._closing)
 
     async def _dispatch(
-        self,
-        req: HttpRequest,
-        reader: asyncio.StreamReader,
-        channel: ResponseChannel,
+            self,
+            req: HttpRequest,
+            reader: asyncio.StreamReader,
+            channel: ResponseChannel,
     ) -> None:
         if req.path == "/healthz":
             if req.method != "GET":
@@ -1176,11 +1175,11 @@ class MockUpstreamServer:
 
     @staticmethod
     def _parse_strict_int_param(
-        *,
-        json_value: Any,
-        query_value: str | None,
-        name: str,
-        minimum: int = 0,
+            *,
+            json_value: Any,
+            query_value: str | None,
+            name: str,
+            minimum: int = 0,
     ) -> int:
         if query_value is not None:
             if not DECIMAL_UINT_RE.match(query_value):
@@ -1197,7 +1196,7 @@ class MockUpstreamServer:
         return result
 
     async def _handle_control(
-        self, req: HttpRequest, channel: ResponseChannel
+            self, req: HttpRequest, channel: ResponseChannel
     ) -> None:
         if req.path == "/_control/lockstep/ack" and req.method == "POST":
             payload = self._parse_json_object(req.body)
@@ -1270,7 +1269,7 @@ class MockUpstreamServer:
         )
 
     def _resolve_request_context(
-        self, req: HttpRequest
+            self, req: HttpRequest
     ) -> tuple[str, str, int | None, ScenarioParams]:
         """Return (scenario_name, model_name, inferred_error_status, params)."""
         # Consume any queued override at the start of this request so a malformed body
@@ -1323,10 +1322,10 @@ class MockUpstreamServer:
         return "basic", model, None, params
 
     async def _handle_chat_completions(
-        self,
-        req: HttpRequest,
-        reader: asyncio.StreamReader,
-        channel: ResponseChannel,
+            self,
+            req: HttpRequest,
+            reader: asyncio.StreamReader,
+            channel: ResponseChannel,
     ) -> None:
         scenario, model, inferred_status, params = self._resolve_request_context(req)
 
@@ -1407,11 +1406,11 @@ class MockUpstreamServer:
         await channel.drain()
 
     async def _scenario_lockstep(
-        self,
-        reader: asyncio.StreamReader,
-        channel: ResponseChannel,
-        model: str,
-        params: ScenarioParams,
+            self,
+            reader: asyncio.StreamReader,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
     ) -> None:
         gate_id = params.get_str("x-mock-lockstep-id", "lockstep_id", "default") or "default"
         event_count = params.get_int(
@@ -1463,10 +1462,10 @@ class MockUpstreamServer:
                 gate.abandoned = True
 
     async def _scenario_fragmented(
-        self,
-        channel: ResponseChannel,
-        model: str,
-        params: ScenarioParams,
+            self,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
     ) -> None:
         seed = params.get_int("x-mock-seed", "seed", 42)
         min_chunk = params.get_int(
@@ -1487,10 +1486,10 @@ class MockUpstreamServer:
         await write_slices(channel, slices, delay_ms=delay_ms)
 
     async def _scenario_large_stream(
-        self,
-        channel: ResponseChannel,
-        model: str,
-        params: ScenarioParams,
+            self,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
     ) -> None:
         total_bytes = params.get_int(
             "x-mock-total-bytes",
@@ -1532,7 +1531,7 @@ class MockUpstreamServer:
         await channel.drain()
 
     async def _scenario_multiline_data(
-        self, channel: ResponseChannel, model: str
+            self, channel: ResponseChannel, model: str
     ) -> None:
         channel.write(self._sse_chunked_headers())
         await channel.drain()
@@ -1545,10 +1544,10 @@ class MockUpstreamServer:
         await channel.drain()
 
     async def _scenario_oversized_event(
-        self,
-        channel: ResponseChannel,
-        model: str,
-        params: ScenarioParams,
+            self,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
     ) -> None:
         event_bytes = params.get_int(
             "x-mock-event-bytes",
@@ -1606,10 +1605,10 @@ class MockUpstreamServer:
             await channel.drain()
 
     async def _scenario_oversized_header(
-        self,
-        channel: ResponseChannel,
-        model: str,
-        params: ScenarioParams,
+            self,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
     ) -> None:
         header_bytes = params.get_int(
             "x-mock-header-bytes",
@@ -1646,19 +1645,19 @@ class MockUpstreamServer:
         await channel.drain()
 
     async def _scenario_upstream_error(
-        self,
-        channel: ResponseChannel,
-        model: str,
-        inferred_status: int | None,
-        params: ScenarioParams,
+            self,
+            channel: ResponseChannel,
+            model: str,
+            inferred_status: int | None,
+            params: ScenarioParams,
     ) -> None:
         default_status = inferred_status if inferred_status is not None else 500
         status_code = params.get_int(
             "x-mock-status", "status", default_status, minimum=400, maximum=599
         )
         content_type = (
-            params.get_str("x-mock-content-type", "content_type", "application/json")
-            or "application/json"
+                params.get_str("x-mock-content-type", "content_type", "application/json")
+                or "application/json"
         )
         truncate_body = params.get_bool("x-mock-truncate-body", "truncate_body", False)
         use_chunked = params.get_bool("x-mock-chunked", "chunked", False)
@@ -1731,20 +1730,20 @@ class MockUpstreamServer:
 
         if use_chunked:
             for pos in range(0, len(body), 4096):
-                channel.write(encode_http_chunk(body[pos : pos + 4096]))
+                channel.write(encode_http_chunk(body[pos: pos + 4096]))
                 await channel.drain()
             channel.write(FINAL_HTTP_CHUNK)
             await channel.drain()
         else:
             for pos in range(0, len(body), 8192):
-                channel.write(body[pos : pos + 8192])
+                channel.write(body[pos: pos + 8192])
                 await channel.drain()
 
     async def _scenario_informational_103(
-        self,
-        channel: ResponseChannel,
-        model: str,
-        params: ScenarioParams,
+            self,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
     ) -> None:
         interim_count = params.get_int(
             "x-mock-interim-count", "interim_count", 1, minimum=1, maximum=1000
@@ -1777,10 +1776,10 @@ class MockUpstreamServer:
         await channel.drain()
 
     async def _scenario_bad_encoding(
-        self, channel: ResponseChannel, params: ScenarioParams
+            self, channel: ResponseChannel, params: ScenarioParams
     ) -> None:
         encoding = (
-            params.get_str("x-mock-content-encoding", "content_encoding", "gzip") or "gzip"
+                params.get_str("x-mock-content-encoding", "content_encoding", "gzip") or "gzip"
         )
         headers = (
             "HTTP/1.1 200 OK\r\n"
@@ -1801,13 +1800,13 @@ class MockUpstreamServer:
         await channel.drain()
 
     async def _scenario_bad_content_type(
-        self, channel: ResponseChannel, params: ScenarioParams
+            self, channel: ResponseChannel, params: ScenarioParams
     ) -> None:
         content_type = (
-            params.get_str(
-                "x-mock-content-type", "content_type", "text/event-stream-invalid"
-            )
-            or "text/event-stream-invalid"
+                params.get_str(
+                    "x-mock-content-type", "content_type", "text/event-stream-invalid"
+                )
+                or "text/event-stream-invalid"
         )
         body = b'{"status":"not-sse"}'
         headers = (
@@ -1821,10 +1820,10 @@ class MockUpstreamServer:
         await channel.drain()
 
     async def _scenario_midstream_abort(
-        self,
-        channel: ResponseChannel,
-        model: str,
-        params: ScenarioParams,
+            self,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
     ) -> None:
         event_count = params.get_int(
             "x-mock-events", "events", 2, minimum=1, maximum=100000
@@ -1845,7 +1844,7 @@ class MockUpstreamServer:
         # Intentionally return without writing FINAL_HTTP_CHUNK or data: [DONE].
 
     async def _scenario_close_delimited(
-        self, channel: ResponseChannel, model: str
+            self, channel: ResponseChannel, model: str
     ) -> None:
         headers = (
             b"HTTP/1.1 200 OK\r\n"
@@ -1868,7 +1867,7 @@ class MockUpstreamServer:
         await channel.drain()
 
     async def _scenario_trailing_incomplete(
-        self, channel: ResponseChannel, model: str
+            self, channel: ResponseChannel, model: str
     ) -> None:
         channel.write(self._sse_chunked_headers())
         await channel.drain()
