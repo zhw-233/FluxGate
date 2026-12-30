@@ -790,18 +790,26 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             await c.close()
 
     async def test_lockstep_eof_during_ack_cleanup_aborts_without_advancing(self) -> None:
-        # B4 deterministic unit regression: feed EOF while eof_task cancellation cleanup
-        # is in progress after ack_task already won FIRST_COMPLETED.
-        reader = asyncio.StreamReader()
+        # B4 deterministic unit regression: inject EOF strictly inside eof_task's
+        # CancelledError cleanup (after ack_task has already won FIRST_COMPLETED).
+        class _EofDuringCancelReader(asyncio.StreamReader):
+            async def read(self, n: int = -1) -> bytes:
+                try:
+                    return await super().read(n)
+                except asyncio.CancelledError:
+                    self.feed_eof()
+                    raise
+
+        reader = _EofDuringCancelReader()
         gate = LockstepGate(generation=1, active=True)
         gate.register_sent(0)
 
         wait_task = asyncio.create_task(gate.wait_ack(0, 2.0, reader))
         await asyncio.sleep(0)  # Let wait_ack start both ack_task and eof_task.
         gate.ack(0, 1)
-        reader.feed_eof()
 
         outcome = await asyncio.wait_for(wait_task, timeout=1.0)
+        self.assertTrue(reader.at_eof())
         self.assertEqual(outcome, "disconnected")
         self.assertTrue(gate.abandoned)
 
