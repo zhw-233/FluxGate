@@ -1,5 +1,7 @@
 # FluxGate
 
+**English** | [简体中文](README.zh-CN.md)
+
 **C++20 LLM Streaming Gateway & Cross-Event Text Redaction**
 
 > **Project Status — Day 0 Bootstrap**: The repository currently contains the design baseline, Week 1 specification, CMake/Ninja/CI build system, formatting checks, and a C++20 coroutine + Boost.Asio/Beast + `nlohmann::json` + GTest toolchain smoke suite. Proxy networking, admission control, and AC redaction are scheduled across Weeks 1–3 below.

@@ -2,6 +2,14 @@
 build/
 cmake-build-*/
 out/
+CMakeUserPresets.json
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
 
 # Editor / IDE / OS
 .DS_Store

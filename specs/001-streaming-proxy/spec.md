@@ -1,5 +1,7 @@
 # Spec 001: Incremental HTTP/1.1 + SSE Streaming Proxy (Week 1)
 
+**English** | [简体中文](spec.zh-CN.md)
+
 **Milestone**: Week 1  
 **Goal**: Forward `POST /v1/chat/completions` streaming SSE responses end-to-end with bounded memory, verified per-event incremental delivery, honest HTTP/SSE truncation semantics, and OpenAI Python SDK compatibility.
 

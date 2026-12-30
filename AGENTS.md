@@ -7,6 +7,7 @@ FluxGate is a **C++20 LLM Streaming Gateway & Cross-Event Text Redaction** proje
 1. Read `docs/DESIGN.md` for architecture, state machine invariants, and scope boundaries.
 2. Read the active milestone spec under `specs/` (currently `specs/001-streaming-proxy/spec.md` and `tasks.md`).
 3. Keep changes proportional to the active task; do not invent speculative abstractions.
+4. Keep bilingual documentation in sync: whenever modifying `README.md`, `docs/DESIGN.md`, or `specs/*/spec.md|tasks.md`, update the paired `*.zh-CN.md` file in the same change.
 
 ## 2. Hard Scope Fence (Do Not Re-Introduce Cut Features)
 
@@ -35,8 +36,11 @@ Unless the user explicitly updates `docs/DESIGN.md`, **never** add:
   ```
 - Inspect actual `git status` and `git diff` plus real test output; never report unverified claims.
 
-## 5. Multi-Agent (T3 Code) Workflow Rules
+## 5. Git & Multi-Agent (T3 Code) Workflow Rules
 
+- **Short-lived feature branches**: Keep `main` always buildable and green. Aside from initial baseline or trivial doc syncs, develop features and fixes on short-lived branches cut from `main` (e.g., `feat/w1-mock-and-e2e`, `fix/...`); never write feature code directly on `main`.
+- **Merge gate & cleanup**: Before merging back into `main`, `./scripts/check.sh` must pass and (for milestones or high-risk changes) blocking findings from a cross-provider independent review must be resolved; delete merged branches promptly.
+- **Commit hygiene**: Keep commits focused with conventional prefixes (`feat:`, `fix:`, `test:`, `docs:`, `chore:`); never commit `build/` or local artifacts.
 - **Spec commit before worktree**: Commit any new or updated `spec.md` before delegating with `isolation: "worktree"`.
 - **Single writer**: Keep at most one writer in a shared workspace; use `isolation: "worktree"` for parallel writes.
 - **Independent review**: For milestone or high-risk reviews, invoke a fresh cross-provider `delegate_task` with explicit model & reasoning effort (`reasoningEffort` for Codex, `thought_level` for Antigravity). Read-only review tasks must leave `git status --porcelain` identical before and after review (no created, modified, or deleted files) and cite file/line/reproduction evidence.

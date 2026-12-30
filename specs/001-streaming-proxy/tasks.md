@@ -1,5 +1,7 @@
 # Week 1 Tasks (`001-streaming-proxy`)
 
+**English** | [简体中文](tasks.zh-CN.md)
+
 Follow Iron Rule #2: build the independent Mock upstream and E2E test oracle **before** implementing the C++ proxy.
 
 - [ ] **T1.1 — Mock SSE Upstream & Fault/Fragmentation Server**: Implement `tools/mock_upstream/server.py` (stdlib Python `asyncio` raw TCP server) supporting `lockstep`, `fragmented`, `large_stream` (>8 MiB), `multiline_data`, `oversized_event`, `oversized_header` (`N-1`/`N`/`N+1`), `upstream_error` (`401`/`429`/`500`/oversized), `informational_103`, `bad_encoding`, `bad_content_type`, and `midstream_abort` (truncated chunked HTTP framing).

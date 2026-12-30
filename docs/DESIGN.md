@@ -1,5 +1,7 @@
 # FluxGate Design Document
 
+**English** | [简体中文](DESIGN.zh-CN.md)
+
 **Project**: FluxGate — C++20 LLM Streaming Gateway & Cross-Event Text Redaction  
 **Status**: Day 0 Baseline (Jointly Reviewed Scope & Architecture)
 
