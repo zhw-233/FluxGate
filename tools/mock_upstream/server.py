@@ -2,9 +2,9 @@
 """Deterministic, zero-dependency asyncio raw-TCP Mock SSE Upstream for FluxGate.
 
 Speaks raw HTTP/1.1 over TCP so tests can control exact HTTP framing, header sizes,
-guaranteed multi-byte UTF-8 and SSE delimiter fragmentation, exclusive lockstep
-per-event gating, informational 1xx headers, non-SSE/error responses, and abnormal
-mid-stream TCP aborts.
+guaranteed multi-byte UTF-8 and SSE delimiter fragmentation, exclusive generation-bound
+lockstep per-event gating, informational 1xx headers, non-SSE/error responses, and
+abnormal mid-stream TCP aborts.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 import json
+import math
 import random
 import re
 import signal
@@ -49,11 +50,12 @@ MAX_INCOMING_HEADER_BYTES = 2 * 1024 * 1024
 MAX_INCOMING_BODY_BYTES = 16 * 1024 * 1024
 MAX_RECORDED_REQUESTS = 64
 
+# Strict full-string anchors (\A...\Z) so trailing bare LF never matches `$`.
 # RFC 9110 §5.6.2 token characters (tchar).
-HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
-DECIMAL_UINT_RE = re.compile(r"^[0-9]+$")
-HEX_UINT_RE = re.compile(r"^[0-9A-Fa-f]+$")
-HTTP_VERSION_RE = re.compile(r"^HTTP/1\.[01]$")
+HEADER_NAME_RE = re.compile(r"\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
+DECIMAL_UINT_RE = re.compile(r"\A[0-9]+\Z")
+HEX_UINT_RE = re.compile(r"\A[0-9A-Fa-f]+\Z")
+HTTP_VERSION_RE = re.compile(r"\AHTTP/1\.[01]\Z")
 
 
 @dataclass(frozen=True)
@@ -134,15 +136,19 @@ class ScenarioParams:
     ) -> int:
         found, raw = self._raw_lookup(header_name, key)
         if not found:
-            return default
-        if isinstance(raw, bool):
-            raise ValueError(f"parameter {key!r} must be an integer, not bool")
-        if isinstance(raw, int):
-            value = raw
-        elif isinstance(raw, str):
-            value = int(raw.strip())
+            value = default
         else:
-            raise ValueError(f"parameter {key!r} must be an integer")
+            if isinstance(raw, bool):
+                raise ValueError(f"parameter {key!r} must be an integer, not bool")
+            if isinstance(raw, int):
+                value = raw
+            elif isinstance(raw, str):
+                stripped = raw.strip(" \t")
+                if not stripped:
+                    raise ValueError(f"parameter {key!r} must be an integer")
+                value = int(stripped)
+            else:
+                raise ValueError(f"parameter {key!r} must be an integer")
         if minimum is not None and value < minimum:
             raise ValueError(f"parameter {key!r} must be >= {minimum}, got {value}")
         if maximum is not None and value > maximum:
@@ -156,11 +162,17 @@ class ScenarioParams:
         default: int | None = None,
         *,
         minimum: int | None = None,
+        maximum: int | None = None,
     ) -> int | None:
         found, _ = self._raw_lookup(header_name, key)
         if not found:
+            if default is not None:
+                if minimum is not None and default < minimum:
+                    raise ValueError(f"parameter {key!r} must be >= {minimum}, got {default}")
+                if maximum is not None and default > maximum:
+                    raise ValueError(f"parameter {key!r} must be <= {maximum}, got {default}")
             return default
-        return self.get_int(header_name, key, 0, minimum=minimum)
+        return self.get_int(header_name, key, 0, minimum=minimum, maximum=maximum)
 
     def get_float(
         self,
@@ -172,15 +184,25 @@ class ScenarioParams:
     ) -> float:
         found, raw = self._raw_lookup(header_name, key)
         if not found:
-            return default
-        if isinstance(raw, bool):
-            raise ValueError(f"parameter {key!r} must be a number, not bool")
-        if isinstance(raw, (int, float)):
-            value = float(raw)
-        elif isinstance(raw, str):
-            value = float(raw.strip())
+            value = default
         else:
-            raise ValueError(f"parameter {key!r} must be a number")
+            if isinstance(raw, bool):
+                raise ValueError(f"parameter {key!r} must be a number, not bool")
+            if isinstance(raw, (int, float)):
+                try:
+                    value = float(raw)
+                except OverflowError as exc:
+                    raise ValueError(f"parameter {key!r} overflows finite float") from exc
+            elif isinstance(raw, str):
+                stripped = raw.strip(" \t")
+                try:
+                    value = float(stripped)
+                except (ValueError, OverflowError) as exc:
+                    raise ValueError(f"parameter {key!r} must be a finite number") from exc
+            else:
+                raise ValueError(f"parameter {key!r} must be a number")
+        if not math.isfinite(value):
+            raise ValueError(f"parameter {key!r} must be finite, got {value!r}")
         if minimum is not None and value < minimum:
             raise ValueError(f"parameter {key!r} must be >= {minimum}, got {value}")
         return value
@@ -192,7 +214,7 @@ class ScenarioParams:
         if isinstance(raw, bool):
             return raw
         if isinstance(raw, str):
-            normalized = raw.strip().lower()
+            normalized = raw.strip(" \t").lower()
             if normalized in {"1", "true", "yes", "on"}:
                 return True
             if normalized in {"0", "false", "no", "off"}:
@@ -226,7 +248,9 @@ class ResponseChannel:
         else:
             self._writer.close()
 
-    async def close_bounded(self, *, force_abort: bool = False, timeout_s: float = 1.0) -> None:
+    async def close_bounded(
+        self, *, force_abort: bool = False, timeout_s: float = 1.0
+    ) -> None:
         if force_abort:
             self.abort()
             return
@@ -238,11 +262,14 @@ class ResponseChannel:
 
 
 class LockstepConflictError(Exception):
-    """Raised when a lockstep gate is busy, inactive, or ACK targets an unsent sequence."""
+    """Raised on lockstep ownership, generation, or unsent-sequence conflicts."""
 
 
 @dataclass
 class LockstepGate:
+    generation: int
+    owner_task: asyncio.Task[None] | None = None
+    owner_channel: ResponseChannel | None = None
     events: dict[int, asyncio.Event] = field(default_factory=dict)
     sent: list[int] = field(default_factory=list)
     acked: list[int] = field(default_factory=list)
@@ -256,9 +283,13 @@ class LockstepGate:
         self.events[seq] = asyncio.Event()
         self.sent.append(seq)
 
-    def ack(self, seq: int) -> None:
+    def ack(self, seq: int, generation: int) -> None:
         if not self.active:
             raise LockstepConflictError("lockstep gate is not active")
+        if generation != self.generation:
+            raise LockstepConflictError(
+                f"stale lockstep generation {generation}; active generation is {self.generation}"
+            )
         ev = self.events.get(seq)
         if ev is None:
             raise LockstepConflictError(f"sequence {seq} has not been sent yet")
@@ -274,9 +305,14 @@ class LockstepGate:
     ) -> str:
         """Wait for seq ACK while also observing peer disconnect.
 
+        Prioritizes disconnect over simultaneous ACK so a half-closed/disconnected
+        peer does not spuriously advance the stream.
         Returns one of: "acked", "timeout", "disconnected".
         """
         ev = self.events[seq]
+        if reader.at_eof():
+            self.abandoned = True
+            return "disconnected"
         if ev.is_set():
             return "acked"
 
@@ -296,9 +332,12 @@ class LockstepGate:
             if not done:
                 self.timed_out = True
                 return "timeout"
+            # Disconnect takes strict precedence if EOF and ACK complete in the same turn.
+            if eof_task in done and not eof_task.cancelled():
+                self.abandoned = True
+                return "disconnected"
             if ack_task in done and not ack_task.cancelled():
                 return "acked"
-            # Peer closed socket (EOF) or sent unexpected bytes on Connection: close stream.
             self.abandoned = True
             return "disconnected"
         finally:
@@ -310,6 +349,7 @@ class LockstepGate:
     def to_dict(self, gate_id: str) -> dict[str, Any]:
         return {
             "id": gate_id,
+            "generation": self.generation,
             "sent": list(self.sent),
             "acked": list(self.acked),
             "active": self.active,
@@ -619,8 +659,6 @@ def build_fragmented_wire_writes(
         wire_parts.append(encoded)
         cursor += len(encoded)
         sse_cursor += len(payload)
-        # Force a TCP write boundary at every mandatory SSE split boundary so UTF-8
-        # bytes and SSE delimiters cross both HTTP chunk and application write cuts.
         if sse_cursor in mandatory_sse_cuts:
             mandatory_wire_cuts.add(cursor)
 
@@ -673,6 +711,9 @@ async def read_http_request(reader: asyncio.StreamReader) -> HttpRequest | None:
     if not lines or not lines[0]:
         raise ValueError("empty HTTP request")
 
+    if b"\r" in lines[0] or b"\n" in lines[0]:
+        raise ValueError("bare CR/LF in request line")
+
     request_line_parts = lines[0].decode("latin-1").split(" ")
     if len(request_line_parts) != 3:
         raise ValueError(f"malformed HTTP request line: {lines[0]!r}")
@@ -690,6 +731,8 @@ async def read_http_request(reader: asyncio.StreamReader) -> HttpRequest | None:
     transfer_encodings: list[str] = []
 
     for raw_line in lines[1:]:
+        if b"\r" in raw_line or b"\n" in raw_line:
+            raise ValueError("bare CR/LF in header line")
         if b":" not in raw_line:
             raise ValueError(f"malformed header line: {raw_line!r}")
         name_b, val_b = raw_line.split(b":", 1)
@@ -728,7 +771,19 @@ async def read_http_request(reader: asyncio.StreamReader) -> HttpRequest | None:
         total = 0
         while True:
             size_line = await buffered.read_until(b"\r\n", 1024)
-            size_token = size_line[:-2].split(b";", 1)[0].strip(b" \t").decode("ascii")
+            raw_size_line = size_line[:-2]
+            if b"\r" in raw_size_line or b"\n" in raw_size_line:
+                raise ValueError("bare CR/LF in chunk size line")
+            # RFC 9112 §7.1.1: no leading whitespace before chunk-size hex digits;
+            # optional BWS is only allowed before a `;chunk-ext` delimiter.
+            if b";" in raw_size_line:
+                size_bytes = raw_size_line.split(b";", 1)[0].rstrip(b" \t")
+            else:
+                size_bytes = raw_size_line
+            try:
+                size_token = size_bytes.decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise ValueError("non-ASCII chunk size") from exc
             if not HEX_UINT_RE.match(size_token):
                 raise ValueError(f"invalid chunk size: {size_token!r}")
             chunk_size = int(size_token, 16)
@@ -856,6 +911,7 @@ class MockUpstreamServer:
         self._active_tasks: set[asyncio.Task[None]] = set()
         self._active_channels: set[ResponseChannel] = set()
         self._lockstep_gates: dict[str, LockstepGate] = {}
+        self._next_lockstep_generation: int = 0
         self._next_scenarios: deque[dict[str, Any]] = deque()
         self.requests: deque[HttpRequest] = deque(maxlen=MAX_RECORDED_REQUESTS)
 
@@ -886,50 +942,82 @@ class MockUpstreamServer:
             self._bound_host = str(sockname[0])
             self._bound_port = int(sockname[1])
 
+    async def _drain_active_connections(self) -> None:
+        while self._active_channels or self._active_tasks:
+            for channel in list(self._active_channels):
+                channel.abort()
+            tasks = list(self._active_tasks)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            # Let any already-queued accept callbacks fire and immediately abort on _closing.
+            await asyncio.sleep(0)
+
     async def stop(self) -> None:
         self._closing = True
         if self._server is not None:
             self._server.close()
+            if hasattr(self._server, "abort_clients"):
+                self._server.abort_clients()
 
-        # Abort active transports first so stalled readers under TCP backpressure
-        # never block graceful shutdown inside writer.wait_closed().
-        for channel in list(self._active_channels):
-            channel.abort()
-
-        tasks = list(self._active_tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        # Yield once before the drain loop so accept callbacks queued right before
+        # server.close() execute and hit `_if self._closing: abort()`.
+        await asyncio.sleep(0)
+        await self._drain_active_connections()
 
         if self._server is not None:
             try:
                 await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
             except asyncio.TimeoutError:
-                pass
+                await self._drain_active_connections()
             self._server = None
+
+        await self._drain_active_connections()
 
     def enqueue_next_scenario(self, override: dict[str, Any]) -> None:
         self._next_scenarios.append(dict(override))
 
-    def ack_lockstep(self, gate_id: str, seq: int) -> LockstepGate:
+    def ack_lockstep(self, gate_id: str, seq: int, generation: int) -> LockstepGate:
         gate = self._lockstep_gates.get(gate_id)
         if gate is None or not gate.active:
             raise LockstepConflictError(f"no active lockstep gate for id {gate_id!r}")
-        gate.ack(seq)
+        gate.ack(seq, generation)
         return gate
 
-    def reset_lockstep(self, gate_id: str | None = None) -> None:
+    async def reset_lockstep(self, gate_id: str | None = None) -> None:
+        """Retire and abort any active lockstep owners before removing target gate(s)."""
         if gate_id is None:
+            targets = list(self._lockstep_gates.items())
             self._lockstep_gates.clear()
         else:
-            self._lockstep_gates.pop(gate_id, None)
+            gate = self._lockstep_gates.pop(gate_id, None)
+            targets = [(gate_id, gate)] if gate is not None else []
+
+        owner_tasks: list[asyncio.Task[None]] = []
+        current_task = asyncio.current_task()
+        for _, gate in targets:
+            if gate.active:
+                gate.active = False
+                gate.abandoned = True
+                if gate.owner_channel is not None:
+                    gate.owner_channel.abort()
+                if (
+                    gate.owner_task is not None
+                    and gate.owner_task is not current_task
+                    and not gate.owner_task.done()
+                ):
+                    gate.owner_task.cancel()
+                    owner_tasks.append(gate.owner_task)
+        if owner_tasks:
+            await asyncio.gather(*owner_tasks, return_exceptions=True)
 
     def get_lockstep_status(self, gate_id: str) -> dict[str, Any]:
         gate = self._lockstep_gates.get(gate_id)
         if gate is None:
             return {
                 "id": gate_id,
+                "generation": None,
                 "sent": [],
                 "acked": [],
                 "active": False,
@@ -939,31 +1027,58 @@ class MockUpstreamServer:
             }
         return gate.to_dict(gate_id)
 
-    def _acquire_exclusive_lockstep_gate(self, gate_id: str) -> LockstepGate:
+    def _acquire_exclusive_lockstep_gate(
+        self, gate_id: str, channel: ResponseChannel
+    ) -> LockstepGate:
         existing = self._lockstep_gates.get(gate_id)
         if existing is not None and existing.active:
             raise LockstepConflictError(
                 f"lockstep gate {gate_id!r} is already owned by an active stream"
             )
-        gate = LockstepGate(active=True)
+        self._next_lockstep_generation += 1
+        gate = LockstepGate(
+            generation=self._next_lockstep_generation,
+            owner_task=asyncio.current_task(),
+            owner_channel=channel,
+            active=True,
+        )
         self._lockstep_gates[gate_id] = gate
         return gate
 
     def _spawn_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        task = asyncio.create_task(self._handle_connection(reader, writer))
-        self._active_tasks.add(task)
-        task.add_done_callback(self._active_tasks.discard)
+        # Synchronously reject connections accepted during shutdown so stop()
+        # never returns while late connection callbacks remain live.
+        if self._closing:
+            transport = writer.transport
+            if transport is not None:
+                transport.abort()
+            else:
+                writer.close()
+            return
 
-    async def _handle_connection(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
+        # Register transport ownership synchronously BEFORE task scheduling so
+        # immediate stop() always sees and aborts the connection.
         channel = ResponseChannel(writer)
         self._active_channels.add(channel)
+        task = asyncio.create_task(self._handle_connection(reader, channel))
+        self._active_tasks.add(task)
+
+        def _cleanup_done(done_task: asyncio.Task[None]) -> None:
+            self._active_tasks.discard(done_task)
+            if channel in self._active_channels:
+                self._active_channels.discard(channel)
+                channel.abort()
+
+        task.add_done_callback(_cleanup_done)
+
+    async def _handle_connection(
+        self, reader: asyncio.StreamReader, channel: ResponseChannel
+    ) -> None:
         force_abort = False
         try:
-            set_tcp_nodelay(writer)
+            set_tcp_nodelay(channel.writer)
             req = await read_http_request(reader)
             if req is None:
                 return
@@ -1044,8 +1159,10 @@ class MockUpstreamServer:
         )
 
     @staticmethod
-    def _parse_json_object(body: bytes) -> dict[str, Any]:
+    def _parse_json_object(body: bytes, *, require_non_empty: bool = False) -> dict[str, Any]:
         if not body:
+            if require_non_empty:
+                raise ValueError("JSON payload must be a non-empty object")
             return {}
         try:
             parsed = json.loads(body.decode("utf-8"))
@@ -1053,20 +1170,30 @@ class MockUpstreamServer:
             raise ValueError(f"invalid JSON payload: {exc}") from exc
         if not isinstance(parsed, dict):
             raise ValueError("JSON payload must be an object")
+        if require_non_empty and not parsed:
+            raise ValueError("JSON payload must be a non-empty object")
         return parsed
 
     @staticmethod
-    def _parse_non_negative_int(value: Any, name: str) -> int:
-        if isinstance(value, bool):
-            raise ValueError(f"{name} must be an integer, not bool")
-        if isinstance(value, int):
-            result = value
-        elif isinstance(value, str) and DECIMAL_UINT_RE.match(value.strip()):
-            result = int(value.strip())
+    def _parse_strict_int_param(
+        *,
+        json_value: Any,
+        query_value: str | None,
+        name: str,
+        minimum: int = 0,
+    ) -> int:
+        if query_value is not None:
+            if not DECIMAL_UINT_RE.match(query_value):
+                raise ValueError(f"{name} query parameter must be an unsigned integer")
+            result = int(query_value)
+        elif json_value is not None:
+            if isinstance(json_value, bool) or not isinstance(json_value, int):
+                raise ValueError(f"{name} must be a JSON integer")
+            result = json_value
         else:
-            raise ValueError(f"{name} must be a non-negative integer")
-        if result < 0:
-            raise ValueError(f"{name} must be >= 0")
+            raise ValueError(f"missing {name}")
+        if result < minimum:
+            raise ValueError(f"{name} must be >= {minimum}")
         return result
 
     async def _handle_control(
@@ -1080,14 +1207,27 @@ class MockUpstreamServer:
             if not isinstance(gate_id, str) or not gate_id:
                 raise ValueError("id must be a non-empty string")
 
-            raw_seq: Any = payload.get("seq")
-            if "seq" in req.query and req.query["seq"]:
-                raw_seq = req.query["seq"][0]
-            if raw_seq is None:
-                raise ValueError("missing seq")
-            seq = self._parse_non_negative_int(raw_seq, "seq")
+            query_seq = req.query["seq"][0] if "seq" in req.query and req.query["seq"] else None
+            seq = self._parse_strict_int_param(
+                json_value=payload.get("seq"),
+                query_value=query_seq,
+                name="seq",
+                minimum=0,
+            )
 
-            gate = self.ack_lockstep(gate_id, seq)
+            query_gen = (
+                req.query["generation"][0]
+                if "generation" in req.query and req.query["generation"]
+                else None
+            )
+            generation = self._parse_strict_int_param(
+                json_value=payload.get("generation"),
+                query_value=query_gen,
+                name="generation",
+                minimum=1,
+            )
+
+            gate = self.ack_lockstep(gate_id, seq, generation)
             await write_json_response(channel, 200, gate.to_dict(gate_id))
             return
 
@@ -1098,12 +1238,12 @@ class MockUpstreamServer:
 
         if req.path == "/_control/lockstep/reset" and req.method == "POST":
             gate_id = req.query.get("id", [None])[0]
-            self.reset_lockstep(gate_id)
+            await self.reset_lockstep(gate_id)
             await write_json_response(channel, 200, {"status": "reset", "id": gate_id})
             return
 
         if req.path == "/_control/next_scenario" and req.method == "POST":
-            override = self._parse_json_object(req.body)
+            override = self._parse_json_object(req.body, require_non_empty=True)
             self.enqueue_next_scenario(override)
             await write_json_response(
                 channel,
@@ -1121,7 +1261,7 @@ class MockUpstreamServer:
         if req.path == "/_control/reset" and req.method == "POST":
             self.requests.clear()
             self._next_scenarios.clear()
-            self.reset_lockstep(None)
+            await self.reset_lockstep(None)
             await write_json_response(channel, 200, {"status": "reset"})
             return
 
@@ -1133,6 +1273,10 @@ class MockUpstreamServer:
         self, req: HttpRequest
     ) -> tuple[str, str, int | None, ScenarioParams]:
         """Return (scenario_name, model_name, inferred_error_status, params)."""
+        # Consume any queued override at the start of this request so a malformed body
+        # does not unexpectedly leak the override onto a later request.
+        control_override = self._next_scenarios.popleft() if self._next_scenarios else {}
+
         model = "mock-model"
         body_mock: dict[str, Any] = {}
         if req.body:
@@ -1149,7 +1293,6 @@ class MockUpstreamServer:
             except (UnicodeDecodeError, json.JSONDecodeError):
                 pass
 
-        control_override = self._next_scenarios.popleft() if self._next_scenarios else {}
         params = ScenarioParams(req, body_mock, control_override)
 
         explicit_scenario = params.get_str("x-mock-scenario", "scenario")
@@ -1165,8 +1308,13 @@ class MockUpstreamServer:
             return "upstream_error", model, 500, params
         if candidate.startswith("error-"):
             code_part = candidate[6:]
-            if code_part.isdigit():
-                return "upstream_error", model, int(code_part), params
+            if DECIMAL_UINT_RE.match(code_part):
+                inferred = int(code_part)
+                if not (400 <= inferred <= 599):
+                    raise ValueError(
+                        f"mock error model status must be in 400..599, got {inferred}"
+                    )
+                return "upstream_error", model, inferred, params
 
         normalized = MODEL_SCENARIO_ALIASES.get(candidate, candidate)
         if normalized in KNOWN_SCENARIOS:
@@ -1272,7 +1420,7 @@ class MockUpstreamServer:
         )
         step_timeout_s = step_timeout_ms / 1000.0
 
-        gate = self._acquire_exclusive_lockstep_gate(gate_id)
+        gate = self._acquire_exclusive_lockstep_gate(gate_id, channel)
         try:
             channel.write(self._sse_chunked_headers())
             await channel.drain()
@@ -1282,7 +1430,7 @@ class MockUpstreamServer:
                     content=f"lockstep-{seq}",
                     role="assistant" if seq == 0 else None,
                     model=model,
-                    chunk_id=f"chatcmpl-lockstep-{seq}",
+                    chunk_id=f"chatcmpl-lockstep-g{gate.generation}-{seq}",
                 )
                 sse_bytes = f"data: {event_json}\n\n".encode("utf-8")
                 gate.register_sent(seq)
@@ -1291,7 +1439,6 @@ class MockUpstreamServer:
 
                 outcome = await gate.wait_ack(seq, step_timeout_s, reader)
                 if outcome != "acked":
-                    # Abort without terminating chunk or [DONE] on timeout or disconnect.
                     return
 
             channel.write(encode_http_chunk(b"data: [DONE]\n\n"))
@@ -1300,6 +1447,8 @@ class MockUpstreamServer:
             gate.completed = True
         finally:
             gate.active = False
+            gate.owner_task = None
+            gate.owner_channel = None
             if not gate.completed and not gate.timed_out:
                 gate.abandoned = True
 
@@ -1533,8 +1682,10 @@ class MockUpstreamServer:
         await channel.drain()
 
         if truncate_body:
-            if len(body) > 0:
-                partial = body[: max(1, len(body) // 2)]
+            # Always send strictly fewer bytes than declared (for len == 1, send 0 bytes).
+            partial_len = len(body) // 2
+            if partial_len > 0:
+                partial = body[:partial_len]
                 if use_chunked:
                     channel.write(encode_http_chunk(partial))
                 else:

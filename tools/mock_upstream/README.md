@@ -27,12 +27,12 @@ python3 -B -m unittest discover -v -s tools/mock_upstream -p "test_*.py"
   3. One-shot queued override via `POST /_control/next_scenario` (for unmodified OpenAI SDK clients).
   4. JSON `model` field aliases (`mock-lockstep`, `mock-fragmented`, `mock-error-401`, etc.) or `basic` default.
 - Control endpoints (for test harnesses):
-  - `POST /_control/lockstep/ack`: acknowledge an already-sent event `seq` on an active lockstep gate `id` (JSON `{"id":"...","seq":0}` or query `?id=...&seq=0`); returns `409 Conflict` for inactive gates or unsent sequences.
-  - `GET /_control/lockstep/status?id=...`: inspect `sent`, `acked`, `active`, `abandoned`, `timed_out`, and `completed` state.
-  - `POST /_control/lockstep/reset`: reset one or all lockstep gates.
-  - `POST /_control/next_scenario`: enqueue a JSON parameter/scenario override object for the next `/v1/chat/completions` request.
+  - `POST /_control/lockstep/ack`: acknowledge an already-sent event `seq` on an active lockstep gate `id` matching its monotonic `generation` (JSON `{"id":"...","generation":1,"seq":0}` or query `?id=...&generation=1&seq=0`; `generation` is embedded in each lockstep SSE event's `"id": "chatcmpl-lockstep-g<generation>-<seq>"` and exposed by `/_control/lockstep/status`). Returns `400` if malformed/missing fields and `409 Conflict` for inactive gates, stale generations, or unsent sequences.
+  - `GET /_control/lockstep/status?id=...`: inspect `generation`, `sent`, `acked`, `active`, `abandoned`, `timed_out`, and `completed` state.
+  - `POST /_control/lockstep/reset`: abort/retire active owner(s) and clear one or all lockstep gates (monotonic generations never repeat).
+  - `POST /_control/next_scenario`: enqueue a non-empty JSON parameter/scenario override object for the next `/v1/chat/completions` request.
   - `GET /_control/requests`: inspect recently received `/v1/chat/completions` requests (method, headers, body).
-  - `POST /_control/reset`: clear recorded requests, queued overrides, and lockstep gates.
+  - `POST /_control/reset`: clear recorded requests, queued overrides, and abort/clear all lockstep gates.
 
 ## Supported Scenarios
 

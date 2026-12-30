@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -22,6 +23,15 @@ from tools.mock_upstream.server import (  # noqa: E402
     build_fragmented_http_chunks,
     build_fragmented_wire_writes,
 )
+
+LOCKSTEP_CHUNK_ID_RE = re.compile(r"\Achatcmpl-lockstep-g([0-9]+)-([0-9]+)\Z")
+
+
+def parse_lockstep_chunk_id(chunk_id: str) -> tuple[int, int]:
+    match = LOCKSTEP_CHUNK_ID_RE.match(chunk_id)
+    if match is None:
+        raise AssertionError(f"unexpected lockstep chunk id: {chunk_id!r}")
+    return int(match.group(1)), int(match.group(2))
 
 
 async def send_raw_bytes(
@@ -216,6 +226,34 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await self.server.stop()
 
+    async def _open_lockstep(
+        self, gate_id: str, *, events: int = 3, step_timeout_ms: float = 2000.0
+    ) -> _IncrementalChunkClient:
+        r, w = await asyncio.open_connection(self.host, self.port)
+        c = _IncrementalChunkClient(r, w)
+        body = json.dumps(
+            {
+                "model": "mock-lockstep",
+                "mock": {
+                    "lockstep_id": gate_id,
+                    "events": events,
+                    "step_timeout_ms": step_timeout_ms,
+                },
+            }
+        ).encode("utf-8")
+        w.write(
+            (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            + body
+        )
+        await w.drain()
+        return c
+
     async def test_healthz_and_routing_errors(self) -> None:
         raw = await raw_request(self.host, self.port, "GET", "/healthz")
         status, headers, _, body = split_http_response(raw)
@@ -239,6 +277,9 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: +2\r\n\r\n{}",
             # Whitespace before header colon (RFC 9112 §5.1)
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length : 2\r\n\r\n{}",
+            # Bare LF inside header field name or value
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nX-Bad\n: 1\r\n\r\n",
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\n\r\n\r\n{}",
             # Unknown transfer coding
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: notchunked\r\n\r\n",
             # Conflicting Transfer-Encoding and Content-Length
@@ -256,23 +297,36 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
                 b"Transfer-Encoding: chunked\r\n\r\n-1\r\n0\r\n\r\n"
             ),
+            # Leading whitespace in chunk size (RFC 9112 §7.1.1)
+            (
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n 2\r\n{}\r\n0\r\n\r\n"
+            ),
+            # Bare LF in chunk size
+            (
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n2\n\r\n{}\r\n0\r\n\r\n"
+            ),
         ]
         for payload in malformed_cases:
             raw = await send_raw_bytes(self.host, self.port, payload, timeout_s=3.0)
             status, _, _, _ = split_http_response(raw)
             self.assertEqual(status, 400, f"expected 400 for {payload!r}, got {status}")
 
-    async def test_malformed_control_payloads_return_400(self) -> None:
-        bad_bodies = [
+    async def test_malformed_control_and_parameter_payloads_return_400(self) -> None:
+        bad_ack_bodies = [
             b"[]",
-            b'{"seq": null}',
-            b'{"seq": true}',
-            b'{"seq": -1}',
-            b'{"seq": "abc"}',
-            b'{"id": 123, "seq": 0}',
+            b'{"seq": null, "generation": 1}',
+            b'{"seq": true, "generation": 1}',
+            b'{"seq": -1, "generation": 1}',
+            b'{"seq": "0", "generation": 1}',
+            b'{"seq": 0}',  # missing generation
+            b'{"seq": 0, "generation": "1"}',  # string generation in JSON
+            b'{"seq": 0, "generation": 0}',  # generation < 1
+            b'{"id": 123, "seq": 0, "generation": 1}',
             b"{invalid json",
         ]
-        for body in bad_bodies:
+        for body in bad_ack_bodies:
             raw = await raw_request(
                 self.host,
                 self.port,
@@ -285,17 +339,59 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 400, f"expected 400 for {body!r}, got {raw!r}")
             self.assertIn("error", json.loads(resp_body))
 
-        # Non-object body for /_control/next_scenario
-        raw_ns = await raw_request(
-            self.host,
-            self.port,
-            "POST",
-            "/_control/next_scenario",
-            headers={"Content-Type": "application/json"},
-            body=b"[]",
-        )
-        st_ns, _, _, _ = split_http_response(raw_ns)
-        self.assertEqual(st_ns, 400)
+        # Empty body and empty JSON object for /_control/next_scenario must return 400.
+        for bad_ns in (b"", b"{}", b"[]"):
+            raw_ns = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/_control/next_scenario",
+                headers={"Content-Type": "application/json"},
+                body=bad_ns,
+            )
+            st_ns, _, _, _ = split_http_response(raw_ns)
+            self.assertEqual(st_ns, 400, f"expected 400 for next_scenario={bad_ns!r}")
+
+        # Non-finite floats, 401-digit integer timeout OverflowError, and out-of-range mock-error-XXX.
+        bad_scenario_requests = [
+            (
+                {"X-Mock-Scenario": "fragmented", "X-Mock-Delay-Ms": "nan"},
+                b"{}",
+            ),
+            (
+                {"X-Mock-Scenario": "fragmented", "X-Mock-Delay-Ms": "inf"},
+                b"{}",
+            ),
+            (
+                {"Content-Type": "application/json"},
+                json.dumps(
+                    {
+                        "model": "mock-lockstep",
+                        "mock": {"step_timeout_ms": 10**400},
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                {"Content-Type": "application/json"},
+                json.dumps({"model": "mock-error-200"}).encode("utf-8"),
+            ),
+            (
+                {"Content-Type": "application/json"},
+                json.dumps({"model": "mock-error-999"}).encode("utf-8"),
+            ),
+        ]
+        for hdrs, body in bad_scenario_requests:
+            raw = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/v1/chat/completions",
+                headers=hdrs,
+                body=body,
+            )
+            st, _, _, resp_body = split_http_response(raw)
+            self.assertEqual(st, 400, f"expected 400 for {hdrs!r}/{body[:60]!r}, got {st}")
+            self.assertIn("error", json.loads(resp_body))
 
     async def test_basic_openai_stream_and_request_recording(self) -> None:
         req_body = json.dumps(
@@ -340,8 +436,8 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorded[0]["headers"]["authorization"], "Bearer sk-test")
         self.assertEqual(json.loads(recorded[0]["body_utf8"])["model"], "gpt-4o-mini")
 
-    async def test_proxy_safe_body_mock_and_next_scenario_controls(self) -> None:
-        # Control via JSON body `mock` object (no X-Mock-* headers; survives proxy forwarding).
+    async def test_proxy_safe_body_mock_and_next_scenario_override_consumption(self) -> None:
+        # Control via JSON body `mock` object (survives FluxGate header filtering).
         body_payload = json.dumps(
             {
                 "model": "mock-oversized-header",
@@ -362,23 +458,50 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         _, complete = decode_chunked_body(body)
         self.assertTrue(complete)
 
-        # Control via /_control/next_scenario (for unmodified OpenAI SDK payloads).
+        # Queued override is consumed by a malformed `mock: []` request (does NOT leak to next).
         q_raw = await raw_request(
             self.host,
             self.port,
             "POST",
             "/_control/next_scenario",
             headers={"Content-Type": "application/json"},
+            body=json.dumps({"scenario": "upstream_error", "status": 429}).encode("utf-8"),
+        )
+        self.assertEqual(split_http_response(q_raw)[0], 200)
+
+        bad_req = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=b'{"mock": []}',
+        )
+        self.assertEqual(split_http_response(bad_req)[0], 400)
+
+        # Subsequent normal request must get basic 200 SSE, NOT the stale 429 override.
+        normal_raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"model": "gpt-4o-mini", "stream": True}).encode("utf-8"),
+        )
+        self.assertEqual(split_http_response(normal_raw)[0], 200)
+
+        # Normal next_scenario override for unmodified OpenAI SDK payloads.
+        q_raw2 = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/_control/next_scenario",
+            headers={"Content-Type": "application/json"},
             body=json.dumps(
-                {
-                    "scenario": "upstream_error",
-                    "status": 429,
-                    "retry_after": "77",
-                }
+                {"scenario": "upstream_error", "status": 429, "retry_after": "77"}
             ).encode("utf-8"),
         )
-        q_st, _, _, _ = split_http_response(q_raw)
-        self.assertEqual(q_st, 200)
+        self.assertEqual(split_http_response(q_raw2)[0], 200)
 
         sdk_raw = await raw_request(
             self.host,
@@ -402,42 +525,27 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             "POST",
             "/_control/lockstep/ack",
             headers={"Content-Type": "application/json"},
-            body=json.dumps({"id": gate_id, "seq": 0}).encode("utf-8"),
+            body=json.dumps({"id": gate_id, "generation": 1, "seq": 0}).encode("utf-8"),
         )
-        pre_st, _, _, _ = split_http_response(pre_ack)
-        self.assertEqual(pre_st, 409)
+        self.assertEqual(split_http_response(pre_ack)[0], 409)
 
-        reader, writer = await asyncio.open_connection(self.host, self.port)
-        client = _IncrementalChunkClient(reader, writer)
+        client = await self._open_lockstep(gate_id, events=5, step_timeout_ms=2000.0)
         try:
-            body = json.dumps(
-                {
-                    "model": "mock-lockstep",
-                    "mock": {
-                        "lockstep_id": gate_id,
-                        "events": 5,
-                        "step_timeout_ms": 2000,
-                    },
-                }
-            ).encode("utf-8")
-            req = (
-                f"POST /v1/chat/completions HTTP/1.1\r\n"
-                f"Host: {self.host}:{self.port}\r\n"
-                f"Content-Type: application/json\r\n"
-                f"Content-Length: {len(body)}\r\n"
-                f"Connection: close\r\n\r\n"
-            ).encode("ascii") + body
-            writer.write(req)
-            await writer.drain()
-
             header_block = await client.read_until(b"\r\n\r\n")
             self.assertTrue(header_block.startswith(b"HTTP/1.1 200 OK\r\n"))
 
+            stream_gen: int | None = None
             for seq in range(5):
                 payload = await client.read_one_http_chunk()
                 text = payload.decode("utf-8")
                 self.assertTrue(text.startswith("data: ") and text.endswith("\n\n"))
                 parsed = json.loads(text[len("data: ") : -2])
+                gen, chunk_seq = parse_lockstep_chunk_id(parsed["id"])
+                if stream_gen is None:
+                    stream_gen = gen
+                else:
+                    self.assertEqual(gen, stream_gen)
+                self.assertEqual(chunk_seq, seq)
                 self.assertEqual(
                     parsed["choices"][0]["delta"]["content"], f"lockstep-{seq}"
                 )
@@ -449,15 +557,16 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                     "POST",
                     "/_control/lockstep/ack",
                     headers={"Content-Type": "application/json"},
-                    body=json.dumps({"id": gate_id, "seq": seq + 1}).encode("utf-8"),
+                    body=json.dumps(
+                        {"id": gate_id, "generation": stream_gen, "seq": seq + 1}
+                    ).encode("utf-8"),
                 )
-                fut_st, _, _, _ = split_http_response(future_ack)
-                self.assertEqual(fut_st, 409)
+                self.assertEqual(split_http_response(future_ack)[0], 409)
 
                 # Before acking seq, server MUST NOT send seq+1.
                 self.assertEqual(len(client.buf), 0)
                 with self.assertRaises(asyncio.TimeoutError):
-                    await asyncio.wait_for(reader.read(1), timeout=0.05)
+                    await asyncio.wait_for(client.reader.read(1), timeout=0.05)
 
                 ack_raw = await raw_request(
                     self.host,
@@ -465,10 +574,11 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                     "POST",
                     "/_control/lockstep/ack",
                     headers={"Content-Type": "application/json"},
-                    body=json.dumps({"id": gate_id, "seq": seq}).encode("utf-8"),
+                    body=json.dumps(
+                        {"id": gate_id, "generation": stream_gen, "seq": seq}
+                    ).encode("utf-8"),
                 )
-                ack_status, _, _, _ = split_http_response(ack_raw)
-                self.assertEqual(ack_status, 200)
+                self.assertEqual(split_http_response(ack_raw)[0], 200)
 
             done_chunk = await client.read_one_http_chunk()
             self.assertEqual(done_chunk, b"data: [DONE]\n\n")
@@ -480,6 +590,7 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             )
             _, _, _, status_body = split_http_response(status_raw)
             st = json.loads(status_body)
+            self.assertEqual(st["generation"], stream_gen)
             self.assertEqual(st["sent"], [0, 1, 2, 3, 4])
             self.assertEqual(st["acked"], [0, 1, 2, 3, 4])
             self.assertFalse(st["active"])
@@ -489,97 +600,156 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
-    async def test_lockstep_exclusive_ownership_and_disconnect_retires_gate(self) -> None:
-        gate_id = "gate-exclusive"
+    async def test_lockstep_delayed_ack_rejected_across_disconnect_and_reset(self) -> None:
+        # B1 regression: delayed ACK from stream A held 1 byte short across BOTH
+        # disconnect and reset MUST NOT release stream B reusing the same gate ID.
+        gate_id = "repeat"
 
-        async def open_lockstep() -> _IncrementalChunkClient:
-            r, w = await asyncio.open_connection(self.host, self.port)
-            c = _IncrementalChunkClient(r, w)
-            body = json.dumps(
-                {
-                    "model": "mock-lockstep",
-                    "mock": {
-                        "lockstep_id": gate_id,
-                        "events": 3,
-                        "step_timeout_ms": 2000,
-                    },
-                }
-            ).encode("utf-8")
-            w.write(
-                (
-                    f"POST /v1/chat/completions HTTP/1.1\r\n"
-                    f"Host: {self.host}:{self.port}\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode("ascii")
-                + body
-            )
-            await w.drain()
-            return c
-
-        c1 = await open_lockstep()
+        # Part 1: Delayed ACK across disconnect.
+        c1 = await self._open_lockstep(gate_id, events=3, step_timeout_ms=2000.0)
+        delayed_r: asyncio.StreamReader | None = None
+        delayed_w: asyncio.StreamWriter | None = None
+        c2: _IncrementalChunkClient | None = None
         try:
-            hdr1 = await c1.read_until(b"\r\n\r\n")
-            self.assertTrue(hdr1.startswith(b"HTTP/1.1 200 OK\r\n"))
-            ev0 = await c1.read_one_http_chunk()
-            self.assertIn(b"lockstep-0", ev0)
+            self.assertTrue((await c1.read_until(b"\r\n\r\n")).startswith(b"HTTP/1.1 200"))
+            ev0_a = await c1.read_one_http_chunk()
+            parsed_a = json.loads(ev0_a.decode("utf-8")[len("data: ") : -2])
+            gen_a, _ = parse_lockstep_chunk_id(parsed_a["id"])
 
-            # Second concurrent connection with the SAME gate_id MUST be rejected with 409.
-            conflict_raw = await raw_request(
+            # Concurrent duplicate gate acquisition MUST return 409.
+            dup_raw = await raw_request(
                 self.host,
                 self.port,
                 "POST",
                 "/v1/chat/completions",
                 headers={"Content-Type": "application/json"},
                 body=json.dumps(
-                    {
-                        "model": "mock-lockstep",
-                        "mock": {"lockstep_id": gate_id, "events": 3},
-                    }
+                    {"model": "mock-lockstep", "mock": {"lockstep_id": gate_id}}
                 ).encode("utf-8"),
             )
-            conflict_st, _, _, _ = split_http_response(conflict_raw)
-            self.assertEqual(conflict_st, 409)
+            self.assertEqual(split_http_response(dup_raw)[0], 409)
 
-            # ACK seq=0, receive seq=1, then disconnect c1 mid-stream.
-            ack0 = await raw_request(
+            # Begin sending A's ACK request, holding the final body byte!
+            ack_body_a = json.dumps(
+                {"id": gate_id, "generation": gen_a, "seq": 0}
+            ).encode("utf-8")
+            ack_head_a = (
+                f"POST /_control/lockstep/ack HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(ack_body_a)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            delayed_r, delayed_w = await asyncio.open_connection(self.host, self.port)
+            delayed_w.write(ack_head_a + ack_body_a[:-1])
+            await delayed_w.drain()
+
+            # Disconnect A and wait for A's gate to retire.
+            await c1.close()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if not self.server.get_lockstep_status(gate_id)["active"]:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertFalse(self.server.get_lockstep_status(gate_id)["active"])
+
+            # Open stream B on the SAME gate_id and receive event 0 (strictly newer generation).
+            c2 = await self._open_lockstep(gate_id, events=3, step_timeout_ms=2000.0)
+            self.assertTrue((await c2.read_until(b"\r\n\r\n")).startswith(b"HTTP/1.1 200"))
+            ev0_b = await c2.read_one_http_chunk()
+            parsed_b = json.loads(ev0_b.decode("utf-8")[len("data: ") : -2])
+            gen_b, _ = parse_lockstep_chunk_id(parsed_b["id"])
+            self.assertGreater(gen_b, gen_a)
+
+            # Complete A's delayed ACK: MUST return 409 Conflict and MUST NOT release B!
+            delayed_w.write(ack_body_a[-1:])
+            await delayed_w.drain()
+            delayed_resp = await asyncio.wait_for(delayed_r.read(4096), timeout=2.0)
+            self.assertEqual(split_http_response(delayed_resp)[0], 409)
+
+            self.assertEqual(len(c2.buf), 0)
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(c2.reader.read(1), timeout=0.06)
+
+            # Part 2: Reset MUST actively abort owner B and still reject stale B ACKs on C!
+            reset_raw = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                f"/_control/lockstep/reset?id={gate_id}",
+            )
+            self.assertEqual(split_http_response(reset_raw)[0], 200)
+
+            # Owner B's connection MUST now observe EOF/reset (retired immediately).
+            try:
+                tail = await asyncio.wait_for(c2.reader.read(1024), timeout=1.0)
+                self.assertEqual(tail, b"")
+            except ConnectionResetError:
+                pass
+            await c2.close()
+            c2 = None
+
+            # Open stream C with same gate_id -> generation > gen_b; B's stale ACK returns 409.
+            c3 = await self._open_lockstep(gate_id, events=2, step_timeout_ms=2000.0)
+            try:
+                self.assertTrue(
+                    (await c3.read_until(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
+                )
+                ev0_c = await c3.read_one_http_chunk()
+                parsed_c = json.loads(ev0_c.decode("utf-8")[len("data: ") : -2])
+                gen_c, _ = parse_lockstep_chunk_id(parsed_c["id"])
+                self.assertGreater(gen_c, gen_b)
+
+                stale_b_ack = await raw_request(
+                    self.host,
+                    self.port,
+                    "POST",
+                    "/_control/lockstep/ack",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps(
+                        {"id": gate_id, "generation": gen_b, "seq": 0}
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(split_http_response(stale_b_ack)[0], 409)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(c3.reader.read(1), timeout=0.06)
+            finally:
+                await c3.close()
+        finally:
+            await c1.close()
+            if c2 is not None:
+                await c2.close()
+            if delayed_w is not None:
+                delayed_w.close()
+                await delayed_w.wait_closed()
+
+    async def test_lockstep_simultaneous_eof_takes_precedence_over_ack(self) -> None:
+        gate_id = "gate-eof-race"
+        c = await self._open_lockstep(gate_id, events=1, step_timeout_ms=2000.0)
+        try:
+            self.assertTrue((await c.read_until(b"\r\n\r\n")).startswith(b"HTTP/1.1 200"))
+            ev0 = await c.read_one_http_chunk()
+            parsed = json.loads(ev0.decode("utf-8")[len("data: ") : -2])
+            gen, _ = parse_lockstep_chunk_id(parsed["id"])
+
+            # Half-close write side before/concurrently with ACK: server must see EOF.
+            c.writer.write_eof()
+            await asyncio.sleep(0.02)
+            ack_raw = await raw_request(
                 self.host,
                 self.port,
                 "POST",
                 "/_control/lockstep/ack",
                 headers={"Content-Type": "application/json"},
-                body=json.dumps({"id": gate_id, "seq": 0}).encode("utf-8"),
+                body=json.dumps({"id": gate_id, "generation": gen, "seq": 0}).encode(
+                    "utf-8"
+                ),
             )
-            self.assertEqual(split_http_response(ack0)[0], 200)
-            ev1 = await c1.read_one_http_chunk()
-            self.assertIn(b"lockstep-1", ev1)
+            self.assertEqual(split_http_response(ack_raw)[0], 409)
+            rem = await asyncio.wait_for(c.reader.read(4096), timeout=1.0)
+            self.assertNotIn(b"[DONE]", rem)
         finally:
-            await c1.close()
-
-        # Wait briefly for server to observe EOF and retire the abandoned gate.
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            st = self.server.get_lockstep_status(gate_id)
-            if not st["active"]:
-                break
-            await asyncio.sleep(0.02)
-        st = self.server.get_lockstep_status(gate_id)
-        self.assertFalse(st["active"])
-        self.assertTrue(st["abandoned"])
-
-        # Reconnect with the SAME gate_id: must start a fresh gate and block after event 0!
-        c2 = await open_lockstep()
-        try:
-            hdr2 = await c2.read_until(b"\r\n\r\n")
-            self.assertTrue(hdr2.startswith(b"HTTP/1.1 200 OK\r\n"))
-            ev0_new = await c2.read_one_http_chunk()
-            self.assertIn(b"lockstep-0", ev0_new)
-            self.assertEqual(len(c2.buf), 0)
-            with self.assertRaises(asyncio.TimeoutError):
-                await asyncio.wait_for(c2.reader.read(1), timeout=0.06)
-        finally:
-            await c2.close()
+            await c.close()
 
     async def test_lockstep_timeout_aborts_without_final_chunk(self) -> None:
         gate_id = "gate-timeout"
@@ -649,7 +819,6 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             http_chunks, complete = decode_chunked_chunks(body)
             self.assertTrue(complete)
 
-            # Verify HTTP chunks themselves actually split multi-byte UTF-8 and \r\r!
             has_split_utf8 = False
             for chunk in http_chunks:
                 try:
@@ -659,7 +828,6 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                     break
             self.assertTrue(has_split_utf8, "expected multi-byte UTF-8 split across HTTP chunks")
 
-            # Verify \r\r is strictly split across two adjacent HTTP chunks.
             self.assertFalse(
                 any(b"\r\r" in c for c in http_chunks),
                 "expected \\r\\r to be split across HTTP chunks",
@@ -679,13 +847,10 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(reassembled, "café-αβγ-你好世界-🚀🎉-done")
 
-        # Also directly verify wire write slices split headers, UTF-8, and \r\r.
         http_payloads, mandatory_sse_cuts = build_fragmented_http_chunks(
             "mock-fragmented", seed=42
         )
         self.assertGreater(len(http_payloads), 10)
-        # Verify every mandatory SSE cut (2/3/4-byte UTF-8 + \r\n\r\n + \n\n + \r\r)
-        # lands on an actual HTTP chunk boundary.
         chunk_boundaries: set[int] = set()
         acc = 0
         for p in http_payloads:
@@ -702,8 +867,6 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             max_chunk=7,
         )
         self.assertTrue(all(1 <= len(w) <= 7 for w in wire_writes))
-        # Verify wire writes split inside HTTP headers, inside final 0\r\n\r\n chunk,
-        # and at every mandatory UTF-8 / SSE delimiter HTTP-chunk boundary.
         wire_boundaries: set[int] = set()
         w_acc = 0
         for w in wire_writes:
@@ -711,19 +874,15 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             wire_boundaries.add(w_acc)
         self.assertIn(5, wire_boundaries)
         self.assertIn(len(headers) - 2, wire_boundaries)
-        self.assertIn(w_acc - 3, wire_boundaries)  # Inside final `0\r\n\r\n`
+        self.assertIn(w_acc - 3, wire_boundaries)
 
-        full_wire = b"".join(wire_writes)
-        # Verify the two bytes of SSE `\r\r` are separated by HTTP chunk framing AND a write cut.
         cr_chunk_idx = next(
             i
             for i in range(len(http_payloads) - 1)
             if http_payloads[i].endswith(b"\r") and http_payloads[i + 1].startswith(b"\r")
         )
         self.assertGreaterEqual(cr_chunk_idx, 0)
-        self.assertGreater(len(full_wire), len(headers))
 
-        # Verify real multi-segment wire reads over loopback TCP.
         reader, writer = await asyncio.open_connection(self.host, self.port)
         try:
             req = (
@@ -802,8 +961,6 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(decoded.endswith(b"data: [DONE]\n\n"))
 
     async def test_oversized_event_completes_http_framing_independently(self) -> None:
-        # B2: Default oversized_event completes HTTP chunked framing cleanly (0\r\n\r\n)
-        # so SSE event overflow is strictly independent from HTTP truncation.
         raw = await raw_request(
             self.host,
             self.port,
@@ -890,7 +1047,7 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(complete)
             self.assertIn(b"header-ok", decoded)
 
-    async def test_upstream_error_variants_and_no_second_response(self) -> None:
+    async def test_upstream_error_variants_and_truncation_edge_cases(self) -> None:
         raw_401 = await raw_request(
             self.host,
             self.port,
@@ -932,6 +1089,25 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(int(hdr_over["content-length"]), 70000)
         self.assertIn("error", json.loads(body_over))
 
+        # 1-byte truncated error body must send 0 bytes (< Content-Length: 1).
+        raw_trunc_1 = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={
+                "X-Mock-Scenario": "upstream_error",
+                "X-Mock-Status": "500",
+                "X-Mock-Error-Body-Bytes": "1",
+                "X-Mock-Truncate-Body": "true",
+            },
+            body=b"{}",
+        )
+        st_t1, hdr_t1, _, body_t1 = split_http_response(raw_trunc_1)
+        self.assertEqual(st_t1, 500)
+        self.assertEqual(int(hdr_t1["content-length"]), 1)
+        self.assertEqual(len(body_t1), 0)
+
         raw_trunc = await raw_request(
             self.host,
             self.port,
@@ -950,7 +1126,7 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(int(hdr_trunc["content-length"]), 500)
         self.assertLess(len(body_trunc), 500)
 
-        # Regression: zero-byte chunked truncated error must NOT emit a second HTTP response!
+        # Zero-byte chunked truncated error must NOT emit a second HTTP response.
         raw_zero_chunked = await raw_request(
             self.host,
             self.port,
@@ -1062,7 +1238,6 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(complete)
         self.assertNotIn(b"[DONE]", decoded)
 
-        # Assert exact event count (2) and exact payloads.
         raw_events = decoded.split(b"\n\n")
         self.assertEqual(raw_events[-1], b"")
         events = raw_events[:-1]
@@ -1111,9 +1286,37 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"complete-first", dec_t)
         self.assertTrue(dec_t.endswith(b'data: {"truncated":true'))
 
+    async def test_stop_race_on_immediate_accept_leaves_no_live_handlers(self) -> None:
+        # B3 regression: open_connection immediately followed by stop() must finish
+        # fast with zero active tasks/channels and reject subsequent /healthz on that socket.
+        for _ in range(25):
+            isolated = MockUpstreamServer(host="127.0.0.1", port=0)
+            await isolated.start()
+            reader, writer = await asyncio.open_connection(isolated.host, isolated.port)
+            try:
+                start_t = time.monotonic()
+                await asyncio.wait_for(isolated.stop(), timeout=1.0)
+                elapsed = time.monotonic() - start_t
+                self.assertLess(elapsed, 0.5)
+                self.assertEqual(len(isolated._active_tasks), 0)
+                self.assertEqual(len(isolated._active_channels), 0)
+
+                # Verify that socket cannot still be served after stop() returns.
+                try:
+                    writer.write(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    resp = await asyncio.wait_for(reader.read(1024), timeout=0.5)
+                    self.assertEqual(resp, b"")
+                except (ConnectionResetError, BrokenPipeError, OSError):
+                    pass
+            finally:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+                except (asyncio.TimeoutError, OSError):
+                    pass
+
     async def test_shutdown_under_stalled_reader_backpressure_does_not_hang(self) -> None:
-        # B3 in-process regression: stall a client on large_stream with tiny SO_RCVBUF,
-        # then stop the server and assert bounded teardown (< 2s).
         isolated = MockUpstreamServer(host="127.0.0.1", port=0)
         await isolated.start()
 
@@ -1133,7 +1336,6 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                     f"Connection: close\r\n\r\n"
                 ).encode("ascii") + body
                 stalled_sock.sendall(req)
-                # Read only status line, then stop consuming to trigger TCP backpressure.
                 return stalled_sock.recv(17)
 
             first_bytes = await asyncio.wait_for(
@@ -1141,18 +1343,18 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(first_bytes.startswith(b"HTTP/1.1 200 OK"))
 
-            # Give server time to fill TCP send buffer and block in drain().
             await asyncio.sleep(0.1)
 
             start_t = time.monotonic()
             await asyncio.wait_for(isolated.stop(), timeout=2.0)
             elapsed = time.monotonic() - start_t
             self.assertLess(elapsed, 2.0)
+            self.assertEqual(len(isolated._active_tasks), 0)
+            self.assertEqual(len(isolated._active_channels), 0)
         finally:
             stalled_sock.close()
 
     async def test_cli_subprocess_startup_and_stalled_sigterm_shutdown(self) -> None:
-        # B3 CLI subprocess regression: stalled large_stream reader + SIGTERM must exit 0 promptly.
         server_script = REPO_ROOT / "tools" / "mock_upstream" / "server.py"
         with tempfile.TemporaryDirectory() as tmpdir:
             port_file = Path(tmpdir) / "port.txt"
@@ -1190,7 +1392,6 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(body), {"status": "ok"})
 
-                # Now attach a stalled reader requesting large_stream before sending SIGTERM.
                 stalled_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 stalled_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
                 stalled_sock.connect(("127.0.0.1", port))
