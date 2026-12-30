@@ -109,4 +109,5 @@ if(BUILD_TESTING)
       -s "${CMAKE_CURRENT_SOURCE_DIR}/tools/mock_upstream"
       -p "test_*.py"
   )
+  set_tests_properties(mock_upstream_self_test PROPERTIES TIMEOUT 60)
 endif()

@@ -7,7 +7,7 @@ Zero-dependency Python 3 `asyncio` raw-TCP HTTP/1.1 + SSE mock upstream server f
 Run standalone:
 
 ```bash
-python3 tools/mock_upstream/server.py --host 127.0.0.1 --port 9000
+python3 -B tools/mock_upstream/server.py --host 127.0.0.1 --port 9000
 ```
 
 Use `--port 0` for an ephemeral port (prints `LISTENING 127.0.0.1:<port>` to stdout and optionally writes the port to `--port-file <path>`).
@@ -18,32 +18,37 @@ Run the built-in wire-level self-tests:
 python3 -B -m unittest discover -v -s tools/mock_upstream -p "test_*.py"
 ```
 
-## Endpoints
+## Endpoints & Scenario Parameter Passing
 
 - `GET /healthz`: returns `200 OK` with `{"status":"ok"}`.
-- `POST /v1/chat/completions`: selects a scenario via `X-Mock-Scenario` header (takes precedence) or JSON `model` field (e.g. `mock-lockstep`, `mock-fragmented`, `mock-error-401`, or any standard model name for OpenAI-compatible `basic` SSE streaming).
+- `POST /v1/chat/completions`: selects a scenario and parameters using the following priority (highest to lowest):
+  1. `X-Mock-*` request headers (direct mock calls).
+  2. JSON request body `"mock": { ... }` object (preserved end-to-end through FluxGate, which does not forward custom `X-Mock-*` headers).
+  3. One-shot queued override via `POST /_control/next_scenario` (for unmodified OpenAI SDK clients).
+  4. JSON `model` field aliases (`mock-lockstep`, `mock-fragmented`, `mock-error-401`, etc.) or `basic` default.
 - Control endpoints (for test harnesses):
-  - `POST /_control/lockstep/ack`: acknowledge event `seq` for gate `id` (JSON `{"id":"...","seq":0}` or query `?id=...&seq=0`).
-  - `GET /_control/lockstep/status?id=...`: inspect `sent`, `acked`, `timed_out`, and `completed` state.
+  - `POST /_control/lockstep/ack`: acknowledge an already-sent event `seq` on an active lockstep gate `id` (JSON `{"id":"...","seq":0}` or query `?id=...&seq=0`); returns `409 Conflict` for inactive gates or unsent sequences.
+  - `GET /_control/lockstep/status?id=...`: inspect `sent`, `acked`, `active`, `abandoned`, `timed_out`, and `completed` state.
   - `POST /_control/lockstep/reset`: reset one or all lockstep gates.
+  - `POST /_control/next_scenario`: enqueue a JSON parameter/scenario override object for the next `/v1/chat/completions` request.
   - `GET /_control/requests`: inspect recently received `/v1/chat/completions` requests (method, headers, body).
-  - `POST /_control/reset`: clear recorded requests and lockstep gates.
+  - `POST /_control/reset`: clear recorded requests, queued overrides, and lockstep gates.
 
 ## Supported Scenarios
 
-| Scenario | Description & Key Headers |
+| Scenario | Description & Key Parameters (Header / `body.mock` key) |
 |---|---|
 | `basic` (default) | Standard OpenAI-compatible SSE stream (`role`, content deltas, `finish_reason: "stop"`, `data: [DONE]`, clean `0\r\n\r\n`). |
-| `lockstep` | Flushes event `k` (`TCP_NODELAY`) and blocks on gate `(X-Mock-Lockstep-Id, k)` until acked (`X-Mock-Events`, `X-Mock-Step-Timeout-Ms`). Aborts without `0\r\n\r\n` or `[DONE]` on timeout. |
-| `fragmented` | Splits headers, HTTP chunk framing, 2/3/4-byte UTF-8, and `\r\n\r\n` / `\n\n` / `\r\r` delimiters into deterministic `1..7` byte writes (`X-Mock-Seed`, `X-Mock-Min-Chunk`, `X-Mock-Max-Chunk`, `X-Mock-Delay-Ms`). |
-| `large_stream` | Streams valid small SSE events exceeding `X-Mock-Total-Bytes` (default `9 MiB` > Beast's 8 MiB default limit; `X-Mock-Event-Payload-Bytes`). |
+| `lockstep` | Exclusive-ownership gate per `X-Mock-Lockstep-Id` / `lockstep_id` (concurrent duplicate returns `409 Conflict`). Flushes event `k` (`TCP_NODELAY`) and blocks until `seq=k` is acked (`events`, `step_timeout_ms`) or peer disconnects. Aborts without `0\r\n\r\n` or `[DONE]` on timeout/disconnect. |
+| `fragmented` | Deterministically forces splits across HTTP headers, chunk size lines, 2/3/4-byte UTF-8, and `\r\n\r\n` / `\n\n` / `\r\r` delimiters in both HTTP chunking and `1..7` byte wire writes (`seed`, `min_chunk`, `max_chunk`, `delay_ms`). |
+| `large_stream` | Streams valid small SSE events exceeding `total_bytes` (default `9 MiB` > Beast's 8 MiB default limit; `event_payload_bytes`). |
 | `multiline_data` | Emits comments, mixed `\r\n` / `\n` / standalone `\r` line endings, `event:` / `id:` fields, multiple `data:` lines, and `\r\r`-terminated events. |
-| `oversized_event` | Sends a single SSE event of `X-Mock-Event-Bytes` (default `70000`) with no blank line by default (`X-Mock-Prefix-Events`), or exact terminated size (`X-Mock-Terminate: true`) for `N-1` / `N` / `N+1` boundary tests. |
-| `oversized_header` | Emits an HTTP/1.1 `200` header block of exact raw length `X-Mock-Header-Bytes` (including status line and `\r\n\r\n`, default `16385`) under fragmented writes (`X-Mock-Fragmented`, `X-Mock-Seed`, `X-Mock-Delay-Ms`). |
-| `upstream_error` | Returns configurable status (`X-Mock-Status` or `mock-error-401` / `429` / `500` / `mock-error-oversized`), `WWW-Authenticate`, `Retry-After`, exact body size (`X-Mock-Error-Body-Bytes`), optional chunking (`X-Mock-Chunked`), or mid-body truncation (`X-Mock-Truncate-Body`). |
-| `informational_103` | Sends `X-Mock-Interim-Count` (default `1`) `1xx` interim responses (`X-Mock-Interim-Status`, default `103`) before final `200 text/event-stream`. |
-| `bad_encoding` | Returns `200 text/event-stream` with `Content-Encoding: gzip` (configurable via `X-Mock-Content-Encoding`). |
-| `bad_content_type` | Returns `200` with `Content-Type: text/event-stream-invalid` (`X-Mock-Content-Type`) and bounded JSON body. |
-| `midstream_abort` | Emits `X-Mock-Events` (default `2`) valid chunked SSE events then closes TCP abruptly without `0\r\n\r\n` or `data: [DONE]`. |
+| `oversized_event` | Sends a single SSE event of `event_bytes` (default `70000`) with no blank line by default (`prefix_events`), or exact terminated size (`terminate: true`) for `N-1` / `N` / `N+1` boundary tests. Completes HTTP chunked framing (`0\r\n\r\n`) cleanly by default so SSE overflow is independent of HTTP truncation (`abort_http: true` optionally omits `0\r\n\r\n`). |
+| `oversized_header` | Emits an HTTP/1.1 `200` header block of exact raw length `header_bytes` (including status line and `\r\n\r\n`, default `16385`) under fragmented writes (`fragmented`, `seed`, `delay_ms`). |
+| `upstream_error` | Returns configurable status (`status` or `mock-error-401` / `429` / `500` / `mock-error-oversized`), `WWW-Authenticate`, `Retry-After`, exact body size (`error_body_bytes`), optional chunking (`chunked`), or mid-body truncation (`truncate_body`). |
+| `informational_103` | Sends `interim_count` (default `1`) `1xx` interim responses (`interim_status`, default `103`) before final `200 text/event-stream`. |
+| `bad_encoding` | Returns `200 text/event-stream` with `Content-Encoding: gzip` (configurable via `content_encoding`). |
+| `bad_content_type` | Returns `200` with `Content-Type: text/event-stream-invalid` (`content_type`) and bounded JSON body. |
+| `midstream_abort` | Emits `events` (default `2`) valid chunked SSE events then closes TCP abruptly without `0\r\n\r\n` or `data: [DONE]`. |
 | `close_delimited` | Streams `200 text/event-stream` with neither `Transfer-Encoding` nor `Content-Length`, closing cleanly at EOF. |
 | `trailing_incomplete` | Sends 1 complete SSE event followed by an unterminated `data:` fragment before clean `0\r\n\r\n`. |

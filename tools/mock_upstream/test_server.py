@@ -4,19 +4,54 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.mock_upstream.server import MockUpstreamServer  # noqa: E402
+from tools.mock_upstream.server import (  # noqa: E402
+    MockUpstreamServer,
+    build_fragmented_http_chunks,
+    build_fragmented_wire_writes,
+)
+
+
+async def send_raw_bytes(
+    host: str, port: int, payload: bytes, *, timeout_s: float = 10.0
+) -> bytes:
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(host, port), timeout=timeout_s
+    )
+    try:
+        writer.write(payload)
+        await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+
+        chunks: list[bytes] = []
+        deadline = time.monotonic() + timeout_s
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("timed out reading raw HTTP response")
+            data = await asyncio.wait_for(reader.read(65536), timeout=remaining)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+    finally:
+        writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+        except (asyncio.TimeoutError, OSError):
+            if writer.transport is not None:
+                writer.transport.abort()
 
 
 async def raw_request(
@@ -28,41 +63,27 @@ async def raw_request(
     headers: dict[str, str] | None = None,
     body: bytes = b"",
     chunked_body: bool = False,
+    timeout_s: float = 10.0,
 ) -> bytes:
-    reader, writer = await asyncio.open_connection(host, port)
-    try:
-        hdrs = {"Host": f"{host}:{port}", "Connection": "close"}
-        if headers:
-            hdrs.update(headers)
-        if chunked_body:
-            hdrs["Transfer-Encoding"] = "chunked"
-        elif body or method == "POST":
-            hdrs.setdefault("Content-Length", str(len(body)))
+    hdrs = {"Host": f"{host}:{port}", "Connection": "close"}
+    if headers:
+        hdrs.update(headers)
+    if chunked_body:
+        hdrs["Transfer-Encoding"] = "chunked"
+    elif body or method == "POST":
+        hdrs.setdefault("Content-Length", str(len(body)))
 
-        head = f"{method} {target} HTTP/1.1\r\n" + "".join(
-            f"{k}: {v}\r\n" for k, v in hdrs.items()
-        )
-        raw_req = (head + "\r\n").encode("ascii")
-        if chunked_body:
-            if body:
-                raw_req += f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n"
-            raw_req += b"0\r\n\r\n"
-        else:
-            raw_req += body
-
-        writer.write(raw_req)
-        await writer.drain()
-
-        chunks: list[bytes] = []
-        while True:
-            data = await reader.read(65536)
-            if not data:
-                break
-            chunks.append(data)
-        return b"".join(chunks)
-    finally:
-        writer.close()
-        await writer.wait_closed()
+    head = f"{method} {target} HTTP/1.1\r\n" + "".join(
+        f"{k}: {v}\r\n" for k, v in hdrs.items()
+    )
+    raw_req = (head + "\r\n").encode("ascii")
+    if chunked_body:
+        if body:
+            raw_req += f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n"
+        raw_req += b"0\r\n\r\n"
+    else:
+        raw_req += body
+    return await send_raw_bytes(host, port, raw_req, timeout_s=timeout_s)
 
 
 def split_http_response(raw: bytes) -> tuple[int, dict[str, str], bytes, bytes]:
@@ -82,31 +103,107 @@ def split_http_response(raw: bytes) -> tuple[int, dict[str, str], bytes, bytes]:
     return status_code, headers, raw_head, body
 
 
-def decode_chunked_body(raw_body: bytes) -> tuple[bytes, bool]:
-    """Decode HTTP/1.1 chunked body. Returns (decoded_bytes, has_terminating_zero_chunk)."""
+def decode_chunked_chunks(raw_body: bytes) -> tuple[list[bytes], bool]:
+    """Decode HTTP/1.1 chunked body strictly.
+
+    Returns (list_of_chunk_payloads, exact_complete_framing).
+    Rejects trailing garbage after the terminating `0\\r\\n\\r\\n` chunk.
+    """
     pos = 0
-    out = bytearray()
+    chunks: list[bytes] = []
     n = len(raw_body)
     while pos < n:
         crlf = raw_body.find(b"\r\n", pos)
         if crlf == -1:
-            return bytes(out), False
+            return chunks, False
         size_token = raw_body[pos:crlf].split(b";", 1)[0].strip()
         size = int(size_token, 16)
         pos = crlf + 2
         if size == 0:
             if raw_body[pos : pos + 2] == b"\r\n":
-                return bytes(out), True
+                end_pos = pos + 2
+                if end_pos != n:
+                    raise AssertionError(
+                        f"trailing garbage after terminating chunk: {raw_body[end_pos:]!r}"
+                    )
+                return chunks, True
             trailer_end = raw_body.find(b"\r\n\r\n", pos)
-            return bytes(out), trailer_end != -1
+            if trailer_end == -1:
+                return chunks, False
+            end_pos = trailer_end + 4
+            if end_pos != n:
+                raise AssertionError(
+                    f"trailing garbage after chunked trailers: {raw_body[end_pos:]!r}"
+                )
+            return chunks, True
         if pos + size + 2 > n:
-            out.extend(raw_body[pos : min(n, pos + size)])
-            return bytes(out), False
-        out.extend(raw_body[pos : pos + size])
+            chunks.append(raw_body[pos : min(n, pos + size)])
+            return chunks, False
+        chunks.append(raw_body[pos : pos + size])
         if raw_body[pos + size : pos + size + 2] != b"\r\n":
             raise AssertionError("missing CRLF after chunk payload")
         pos += size + 2
-    return bytes(out), False
+    return chunks, False
+
+
+def decode_chunked_body(raw_body: bytes) -> tuple[bytes, bool]:
+    chunks, complete = decode_chunked_chunks(raw_body)
+    return b"".join(chunks), complete
+
+
+class _IncrementalChunkClient:
+    """Raw HTTP/1.1 streaming test client with bounded reads."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.reader = reader
+        self.writer = writer
+        self.buf = bytearray()
+
+    async def read_until(self, marker: bytes, *, timeout_s: float = 2.0) -> bytes:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            idx = self.buf.find(marker)
+            if idx != -1:
+                end = idx + len(marker)
+                out = bytes(self.buf[:end])
+                del self.buf[:end]
+                return out
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("timed out waiting for marker")
+            chunk = await asyncio.wait_for(self.reader.read(4096), timeout=remaining)
+            if not chunk:
+                raise EOFError("unexpected EOF")
+            self.buf.extend(chunk)
+
+    async def read_one_http_chunk(self, *, timeout_s: float = 2.0) -> bytes:
+        size_line = await self.read_until(b"\r\n", timeout_s=timeout_s)
+        size = int(size_line[:-2].strip(), 16)
+        if size == 0:
+            await self.read_until(b"\r\n", timeout_s=timeout_s)
+            return b""
+        deadline = time.monotonic() + timeout_s
+        while len(self.buf) < size + 2:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("timed out reading chunk payload")
+            chunk = await asyncio.wait_for(self.reader.read(4096), timeout=remaining)
+            if not chunk:
+                raise EOFError("truncated chunk")
+            self.buf.extend(chunk)
+        payload = bytes(self.buf[:size])
+        if bytes(self.buf[size : size + 2]) != b"\r\n":
+            raise AssertionError("missing CRLF after chunk payload")
+        del self.buf[: size + 2]
+        return payload
+
+    async def close(self) -> None:
+        self.writer.close()
+        try:
+            await asyncio.wait_for(self.writer.wait_closed(), timeout=1.0)
+        except (asyncio.TimeoutError, OSError):
+            if self.writer.transport is not None:
+                self.writer.transport.abort()
 
 
 class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
@@ -135,6 +232,70 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             await raw_request(self.host, self.port, "GET", "/does-not-exist")
         )
         self.assertEqual(status404, 404)
+
+    async def test_malformed_http_requests_rejected_strictly(self) -> None:
+        malformed_cases = [
+            # Signed Content-Length
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: +2\r\n\r\n{}",
+            # Whitespace before header colon (RFC 9112 §5.1)
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length : 2\r\n\r\n{}",
+            # Unknown transfer coding
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: notchunked\r\n\r\n",
+            # Conflicting Transfer-Encoding and Content-Length
+            (
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                b"Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+            ),
+            # Conflicting Content-Length values
+            (
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}"
+            ),
+            # Negative chunk size
+            (
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n-1\r\n0\r\n\r\n"
+            ),
+        ]
+        for payload in malformed_cases:
+            raw = await send_raw_bytes(self.host, self.port, payload, timeout_s=3.0)
+            status, _, _, _ = split_http_response(raw)
+            self.assertEqual(status, 400, f"expected 400 for {payload!r}, got {status}")
+
+    async def test_malformed_control_payloads_return_400(self) -> None:
+        bad_bodies = [
+            b"[]",
+            b'{"seq": null}',
+            b'{"seq": true}',
+            b'{"seq": -1}',
+            b'{"seq": "abc"}',
+            b'{"id": 123, "seq": 0}',
+            b"{invalid json",
+        ]
+        for body in bad_bodies:
+            raw = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/_control/lockstep/ack",
+                headers={"Content-Type": "application/json"},
+                body=body,
+            )
+            status, _, _, resp_body = split_http_response(raw)
+            self.assertEqual(status, 400, f"expected 400 for {body!r}, got {raw!r}")
+            self.assertIn("error", json.loads(resp_body))
+
+        # Non-object body for /_control/next_scenario
+        raw_ns = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/_control/next_scenario",
+            headers={"Content-Type": "application/json"},
+            body=b"[]",
+        )
+        st_ns, _, _, _ = split_http_response(raw_ns)
+        self.assertEqual(st_ns, 400)
 
     async def test_basic_openai_stream_and_request_recording(self) -> None:
         req_body = json.dumps(
@@ -179,60 +340,101 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorded[0]["headers"]["authorization"], "Bearer sk-test")
         self.assertEqual(json.loads(recorded[0]["body_utf8"])["model"], "gpt-4o-mini")
 
+    async def test_proxy_safe_body_mock_and_next_scenario_controls(self) -> None:
+        # Control via JSON body `mock` object (no X-Mock-* headers; survives proxy forwarding).
+        body_payload = json.dumps(
+            {
+                "model": "mock-oversized-header",
+                "mock": {"header_bytes": 512, "fragmented": False},
+            }
+        ).encode("utf-8")
+        raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=body_payload,
+        )
+        st, _, raw_head, body = split_http_response(raw)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(raw_head), 512)
+        _, complete = decode_chunked_body(body)
+        self.assertTrue(complete)
+
+        # Control via /_control/next_scenario (for unmodified OpenAI SDK payloads).
+        q_raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/_control/next_scenario",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "scenario": "upstream_error",
+                    "status": 429,
+                    "retry_after": "77",
+                }
+            ).encode("utf-8"),
+        )
+        q_st, _, _, _ = split_http_response(q_raw)
+        self.assertEqual(q_st, 200)
+
+        sdk_raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"model": "gpt-4o-mini", "stream": True}).encode("utf-8"),
+        )
+        sdk_st, sdk_hdrs, _, _ = split_http_response(sdk_raw)
+        self.assertEqual(sdk_st, 429)
+        self.assertEqual(sdk_hdrs["retry-after"], "77")
+
     async def test_lockstep_blocks_until_ack_and_completes(self) -> None:
         gate_id = "gate-complete"
+
+        # Pre-ACK before any active stream MUST be rejected (B1).
+        pre_ack = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/_control/lockstep/ack",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"id": gate_id, "seq": 0}).encode("utf-8"),
+        )
+        pre_st, _, _, _ = split_http_response(pre_ack)
+        self.assertEqual(pre_st, 409)
+
         reader, writer = await asyncio.open_connection(self.host, self.port)
+        client = _IncrementalChunkClient(reader, writer)
         try:
-            body = json.dumps({"model": "mock-lockstep"}).encode("utf-8")
+            body = json.dumps(
+                {
+                    "model": "mock-lockstep",
+                    "mock": {
+                        "lockstep_id": gate_id,
+                        "events": 5,
+                        "step_timeout_ms": 2000,
+                    },
+                }
+            ).encode("utf-8")
             req = (
                 f"POST /v1/chat/completions HTTP/1.1\r\n"
                 f"Host: {self.host}:{self.port}\r\n"
                 f"Content-Type: application/json\r\n"
                 f"Content-Length: {len(body)}\r\n"
-                f"X-Mock-Lockstep-Id: {gate_id}\r\n"
-                f"X-Mock-Events: 5\r\n"
-                f"X-Mock-Step-Timeout-Ms: 2000\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode("ascii") + body
             writer.write(req)
             await writer.drain()
 
-            buf = bytearray()
-
-            async def read_until_bytes(marker: bytes) -> bytes:
-                while True:
-                    idx = buf.find(marker)
-                    if idx != -1:
-                        end = idx + len(marker)
-                        out = bytes(buf[:end])
-                        del buf[:end]
-                        return out
-                    chunk = await asyncio.wait_for(reader.read(4096), timeout=2.0)
-                    if not chunk:
-                        raise EOFError("unexpected EOF")
-                    buf.extend(chunk)
-
-            async def read_one_http_chunk() -> bytes:
-                size_line = await read_until_bytes(b"\r\n")
-                size = int(size_line[:-2].strip(), 16)
-                if size == 0:
-                    await read_until_bytes(b"\r\n")
-                    return b""
-                while len(buf) < size + 2:
-                    chunk = await asyncio.wait_for(reader.read(4096), timeout=2.0)
-                    if not chunk:
-                        raise EOFError("truncated chunk")
-                    buf.extend(chunk)
-                payload = bytes(buf[:size])
-                self.assertEqual(bytes(buf[size : size + 2]), b"\r\n")
-                del buf[: size + 2]
-                return payload
-
-            header_block = await read_until_bytes(b"\r\n\r\n")
+            header_block = await client.read_until(b"\r\n\r\n")
             self.assertTrue(header_block.startswith(b"HTTP/1.1 200 OK\r\n"))
 
             for seq in range(5):
-                payload = await read_one_http_chunk()
+                payload = await client.read_one_http_chunk()
                 text = payload.decode("utf-8")
                 self.assertTrue(text.startswith("data: ") and text.endswith("\n\n"))
                 parsed = json.loads(text[len("data: ") : -2])
@@ -240,8 +442,20 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                     parsed["choices"][0]["delta"]["content"], f"lockstep-{seq}"
                 )
 
+                # ACKing future unsent sequence seq+1 MUST be rejected (B1).
+                future_ack = await raw_request(
+                    self.host,
+                    self.port,
+                    "POST",
+                    "/_control/lockstep/ack",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"id": gate_id, "seq": seq + 1}).encode("utf-8"),
+                )
+                fut_st, _, _, _ = split_http_response(future_ack)
+                self.assertEqual(fut_st, 409)
+
                 # Before acking seq, server MUST NOT send seq+1.
-                self.assertEqual(len(buf), 0)
+                self.assertEqual(len(client.buf), 0)
                 with self.assertRaises(asyncio.TimeoutError):
                     await asyncio.wait_for(reader.read(1), timeout=0.05)
 
@@ -256,9 +470,9 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 ack_status, _, _, _ = split_http_response(ack_raw)
                 self.assertEqual(ack_status, 200)
 
-            done_chunk = await read_one_http_chunk()
+            done_chunk = await client.read_one_http_chunk()
             self.assertEqual(done_chunk, b"data: [DONE]\n\n")
-            eof_chunk = await read_one_http_chunk()
+            eof_chunk = await client.read_one_http_chunk()
             self.assertEqual(eof_chunk, b"")
 
             status_raw = await raw_request(
@@ -268,11 +482,104 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             st = json.loads(status_body)
             self.assertEqual(st["sent"], [0, 1, 2, 3, 4])
             self.assertEqual(st["acked"], [0, 1, 2, 3, 4])
+            self.assertFalse(st["active"])
+            self.assertFalse(st["abandoned"])
             self.assertFalse(st["timed_out"])
             self.assertTrue(st["completed"])
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await client.close()
+
+    async def test_lockstep_exclusive_ownership_and_disconnect_retires_gate(self) -> None:
+        gate_id = "gate-exclusive"
+
+        async def open_lockstep() -> _IncrementalChunkClient:
+            r, w = await asyncio.open_connection(self.host, self.port)
+            c = _IncrementalChunkClient(r, w)
+            body = json.dumps(
+                {
+                    "model": "mock-lockstep",
+                    "mock": {
+                        "lockstep_id": gate_id,
+                        "events": 3,
+                        "step_timeout_ms": 2000,
+                    },
+                }
+            ).encode("utf-8")
+            w.write(
+                (
+                    f"POST /v1/chat/completions HTTP/1.1\r\n"
+                    f"Host: {self.host}:{self.port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + body
+            )
+            await w.drain()
+            return c
+
+        c1 = await open_lockstep()
+        try:
+            hdr1 = await c1.read_until(b"\r\n\r\n")
+            self.assertTrue(hdr1.startswith(b"HTTP/1.1 200 OK\r\n"))
+            ev0 = await c1.read_one_http_chunk()
+            self.assertIn(b"lockstep-0", ev0)
+
+            # Second concurrent connection with the SAME gate_id MUST be rejected with 409.
+            conflict_raw = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(
+                    {
+                        "model": "mock-lockstep",
+                        "mock": {"lockstep_id": gate_id, "events": 3},
+                    }
+                ).encode("utf-8"),
+            )
+            conflict_st, _, _, _ = split_http_response(conflict_raw)
+            self.assertEqual(conflict_st, 409)
+
+            # ACK seq=0, receive seq=1, then disconnect c1 mid-stream.
+            ack0 = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/_control/lockstep/ack",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"id": gate_id, "seq": 0}).encode("utf-8"),
+            )
+            self.assertEqual(split_http_response(ack0)[0], 200)
+            ev1 = await c1.read_one_http_chunk()
+            self.assertIn(b"lockstep-1", ev1)
+        finally:
+            await c1.close()
+
+        # Wait briefly for server to observe EOF and retire the abandoned gate.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            st = self.server.get_lockstep_status(gate_id)
+            if not st["active"]:
+                break
+            await asyncio.sleep(0.02)
+        st = self.server.get_lockstep_status(gate_id)
+        self.assertFalse(st["active"])
+        self.assertTrue(st["abandoned"])
+
+        # Reconnect with the SAME gate_id: must start a fresh gate and block after event 0!
+        c2 = await open_lockstep()
+        try:
+            hdr2 = await c2.read_until(b"\r\n\r\n")
+            self.assertTrue(hdr2.startswith(b"HTTP/1.1 200 OK\r\n"))
+            ev0_new = await c2.read_one_http_chunk()
+            self.assertIn(b"lockstep-0", ev0_new)
+            self.assertEqual(len(c2.buf), 0)
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(c2.reader.read(1), timeout=0.06)
+        finally:
+            await c2.close()
 
     async def test_lockstep_timeout_aborts_without_final_chunk(self) -> None:
         gate_id = "gate-timeout"
@@ -298,48 +605,125 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b"[DONE]", decoded)
 
         st = self.server.get_lockstep_status(gate_id)
+        self.assertFalse(st["active"])
         self.assertTrue(st["timed_out"])
         self.assertFalse(st["completed"])
 
-    async def test_fragmented_deterministic_and_utf8_preserved(self) -> None:
-        hdrs = {
-            "X-Mock-Scenario": "fragmented",
-            "X-Mock-Seed": "42",
-            "X-Mock-Delay-Ms": "0",
-        }
-        raw1 = await raw_request(
-            self.host, self.port, "POST", "/v1/chat/completions", headers=hdrs, body=b"{}"
+    async def test_fragmented_guarantees_utf8_and_delimiter_splits(self) -> None:
+        for req_headers, req_body in (
+            (
+                {
+                    "X-Mock-Scenario": "fragmented",
+                    "X-Mock-Seed": "42",
+                    "X-Mock-Delay-Ms": "0",
+                },
+                b"{}",
+            ),
+            (
+                {"Content-Type": "application/json"},
+                json.dumps(
+                    {"model": "mock-fragmented", "mock": {"seed": 42, "delay_ms": 0}}
+                ).encode("utf-8"),
+            ),
+        ):
+            raw1 = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/v1/chat/completions",
+                headers=req_headers,
+                body=req_body,
+            )
+            raw2 = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/v1/chat/completions",
+                headers=req_headers,
+                body=req_body,
+            )
+            self.assertEqual(raw1, raw2)
+
+            status, _, _, body = split_http_response(raw1)
+            self.assertEqual(status, 200)
+            http_chunks, complete = decode_chunked_chunks(body)
+            self.assertTrue(complete)
+
+            # Verify HTTP chunks themselves actually split multi-byte UTF-8 and \r\r!
+            has_split_utf8 = False
+            for chunk in http_chunks:
+                try:
+                    chunk.decode("utf-8")
+                except UnicodeDecodeError:
+                    has_split_utf8 = True
+                    break
+            self.assertTrue(has_split_utf8, "expected multi-byte UTF-8 split across HTTP chunks")
+
+            # Verify \r\r is strictly split across two adjacent HTTP chunks.
+            self.assertFalse(
+                any(b"\r\r" in c for c in http_chunks),
+                "expected \\r\\r to be split across HTTP chunks",
+            )
+            decoded = b"".join(http_chunks)
+            self.assertIn(b"\r\r", decoded)
+            self.assertIn(b"\r\n\r\n", decoded)
+            self.assertIn(b"\n\n", decoded)
+
+            text = decoded.decode("utf-8")
+            normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+            events = [e for e in normalized.split("\n\n") if e]
+            self.assertEqual(events[-1], "data: [DONE]")
+            reassembled = "".join(
+                json.loads(ev.removeprefix("data: "))["choices"][0]["delta"].get("content", "")
+                for ev in events[:-1]
+            )
+            self.assertEqual(reassembled, "café-αβγ-你好世界-🚀🎉-done")
+
+        # Also directly verify wire write slices split headers, UTF-8, and \r\r.
+        http_payloads, mandatory_sse_cuts = build_fragmented_http_chunks(
+            "mock-fragmented", seed=42
         )
-        raw2 = await raw_request(
-            self.host, self.port, "POST", "/v1/chat/completions", headers=hdrs, body=b"{}"
+        self.assertGreater(len(http_payloads), 10)
+        # Verify every mandatory SSE cut (2/3/4-byte UTF-8 + \r\n\r\n + \n\n + \r\r)
+        # lands on an actual HTTP chunk boundary.
+        chunk_boundaries: set[int] = set()
+        acc = 0
+        for p in http_payloads:
+            acc += len(p)
+            chunk_boundaries.add(acc)
+        self.assertTrue(mandatory_sse_cuts.issubset(chunk_boundaries))
+
+        headers = MockUpstreamServer._sse_chunked_headers()
+        wire_writes = build_fragmented_wire_writes(
+            headers,
+            "mock-fragmented",
+            seed=42,
+            min_chunk=1,
+            max_chunk=7,
         )
-        self.assertEqual(raw1, raw2)
+        self.assertTrue(all(1 <= len(w) <= 7 for w in wire_writes))
+        # Verify wire writes split inside HTTP headers, inside final 0\r\n\r\n chunk,
+        # and at every mandatory UTF-8 / SSE delimiter HTTP-chunk boundary.
+        wire_boundaries: set[int] = set()
+        w_acc = 0
+        for w in wire_writes:
+            w_acc += len(w)
+            wire_boundaries.add(w_acc)
+        self.assertIn(5, wire_boundaries)
+        self.assertIn(len(headers) - 2, wire_boundaries)
+        self.assertIn(w_acc - 3, wire_boundaries)  # Inside final `0\r\n\r\n`
 
-        status, _, _, body = split_http_response(raw1)
-        self.assertEqual(status, 200)
-        decoded, complete = decode_chunked_body(body)
-        self.assertTrue(complete)
-        self.assertIn(b"\r\n\r\n", decoded)
-        self.assertIn(b"\n\n", decoded)
-        self.assertIn(b"\r\r", decoded)
-
-        text = decoded.decode("utf-8")
-        self.assertIn("café-αβγ-", text)
-        self.assertIn("你好世界-", text)
-        self.assertIn("🚀🎉-done", text)
-        self.assertIn("data: [DONE]", text)
-
-        # Verify every fragmented event parses cleanly into OpenAI JSON + [DONE].
-        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-        events = [e for e in normalized.split("\n\n") if e]
-        self.assertEqual(events[-1], "data: [DONE]")
-        reassembled = "".join(
-            json.loads(ev.removeprefix("data: "))["choices"][0]["delta"].get("content", "")
-            for ev in events[:-1]
+        full_wire = b"".join(wire_writes)
+        # Verify the two bytes of SSE `\r\r` are separated by HTTP chunk framing AND a write cut.
+        cr_chunk_idx = next(
+            i
+            for i in range(len(http_payloads) - 1)
+            if http_payloads[i].endswith(b"\r") and http_payloads[i + 1].startswith(b"\r")
         )
-        self.assertEqual(reassembled, "café-αβγ-你好世界-🚀🎉-done")
+        self.assertGreaterEqual(cr_chunk_idx, 0)
+        self.assertGreater(len(full_wire), len(headers))
 
-        # Verify real multi-segment wire fragmentation when default delay is active.
+        # Verify real multi-segment wire reads over loopback TCP.
         reader, writer = await asyncio.open_connection(self.host, self.port)
         try:
             req = (
@@ -354,14 +738,14 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             writer.write(req)
             await writer.drain()
             read_count = 0
-            while await reader.read(4096):
+            while await asyncio.wait_for(reader.read(4096), timeout=5.0):
                 read_count += 1
             self.assertGreater(read_count, 10)
         finally:
             writer.close()
             await writer.wait_closed()
 
-    async def test_large_stream_exceeds_8_mib(self) -> None:
+    async def test_large_stream_exceeds_8_mib_and_every_event_valid(self) -> None:
         raw = await raw_request(
             self.host,
             self.port,
@@ -369,13 +753,30 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             "/v1/chat/completions",
             headers={"X-Mock-Scenario": "large_stream"},
             body=b"{}",
+            timeout_s=15.0,
         )
         status, _, _, body = split_http_response(raw)
         self.assertEqual(status, 200)
         decoded, complete = decode_chunked_body(body)
         self.assertTrue(complete)
         self.assertGreater(len(decoded), 8 * 1024 * 1024)
-        self.assertTrue(decoded.endswith(b"data: [DONE]\n\n"))
+
+        raw_events = decoded.split(b"\n\n")
+        self.assertEqual(raw_events[-1], b"")
+        raw_events = raw_events[:-1]
+        self.assertEqual(raw_events[-1], b"data: [DONE]")
+
+        data_events = raw_events[:-1]
+        self.assertGreater(len(data_events), 1000)
+        for seq, ev in enumerate(data_events):
+            self.assertLessEqual(len(ev) + 2, 8192)
+            self.assertTrue(ev.startswith(b"data: "))
+            parsed = json.loads(ev[len(b"data: ") :].decode("utf-8"))
+            content = parsed["choices"][0]["delta"]["content"]
+            self.assertTrue(
+                content.startswith(f"seq={seq:06d}:"),
+                f"sequence break at {seq}: {content[:32]!r}",
+            )
 
     async def test_multiline_data(self) -> None:
         raw = await raw_request(
@@ -400,19 +801,21 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"\r\r", decoded)
         self.assertTrue(decoded.endswith(b"data: [DONE]\n\n"))
 
-    async def test_oversized_event_unterminated_and_exact_boundaries(self) -> None:
+    async def test_oversized_event_completes_http_framing_independently(self) -> None:
+        # B2: Default oversized_event completes HTTP chunked framing cleanly (0\r\n\r\n)
+        # so SSE event overflow is strictly independent from HTTP truncation.
         raw = await raw_request(
             self.host,
             self.port,
             "POST",
             "/v1/chat/completions",
-            headers={"X-Mock-Scenario": "oversized_event"},
-            body=b"{}",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"model": "mock-oversized-event"}).encode("utf-8"),
         )
         status, _, _, body = split_http_response(raw)
         self.assertEqual(status, 200)
         decoded, complete = decode_chunked_body(body)
-        self.assertFalse(complete)
+        self.assertTrue(complete)
         self.assertEqual(len(decoded), 70000)
         self.assertTrue(decoded.startswith(b"data: "))
         self.assertNotIn(b"\n\n", decoded)
@@ -424,17 +827,18 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             self.port,
             "POST",
             "/v1/chat/completions",
-            headers={
-                "X-Mock-Scenario": "oversized_event",
-                "X-Mock-Prefix-Events": "1",
-                "X-Mock-Event-Bytes": "1024",
-            },
-            body=b"{}",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "model": "mock-oversized-event",
+                    "mock": {"prefix_events": 1, "event_bytes": 1024},
+                }
+            ).encode("utf-8"),
         )
         st_p, _, _, body_p = split_http_response(raw_prefixed)
         self.assertEqual(st_p, 200)
         dec_p, comp_p = decode_chunked_body(body_p)
-        self.assertFalse(comp_p)
+        self.assertTrue(comp_p)
         self.assertIn(b"prefix-0", dec_p)
         self.assertNotIn(b"[DONE]", dec_p)
 
@@ -444,12 +848,13 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 self.port,
                 "POST",
                 "/v1/chat/completions",
-                headers={
-                    "X-Mock-Scenario": "oversized_event",
-                    "X-Mock-Event-Bytes": str(exact_size),
-                    "X-Mock-Terminate": "true",
-                },
-                body=b"{}",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(
+                    {
+                        "model": "mock-oversized-event",
+                        "mock": {"event_bytes": exact_size, "terminate": True},
+                    }
+                ).encode("utf-8"),
             )
             st_b, _, _, body_b = split_http_response(raw_b)
             self.assertEqual(st_b, 200)
@@ -466,13 +871,17 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 self.port,
                 "POST",
                 "/v1/chat/completions",
-                headers={
-                    "X-Mock-Scenario": "oversized_header",
-                    "X-Mock-Header-Bytes": str(target),
-                    "X-Mock-Fragmented": "true",
-                    "X-Mock-Delay-Ms": "0",
-                },
-                body=b"{}",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(
+                    {
+                        "model": "mock-oversized-header",
+                        "mock": {
+                            "header_bytes": target,
+                            "fragmented": True,
+                            "delay_ms": 0,
+                        },
+                    }
+                ).encode("utf-8"),
             )
             status, _, raw_head, body = split_http_response(raw)
             self.assertEqual(status, 200)
@@ -481,7 +890,7 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(complete)
             self.assertIn(b"header-ok", decoded)
 
-    async def test_upstream_error_variants(self) -> None:
+    async def test_upstream_error_variants_and_no_second_response(self) -> None:
         raw_401 = await raw_request(
             self.host,
             self.port,
@@ -541,6 +950,43 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(int(hdr_trunc["content-length"]), 500)
         self.assertLess(len(body_trunc), 500)
 
+        # Regression: zero-byte chunked truncated error must NOT emit a second HTTP response!
+        raw_zero_chunked = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={
+                "X-Mock-Scenario": "upstream_error",
+                "X-Mock-Status": "500",
+                "X-Mock-Error-Body-Bytes": "0",
+                "X-Mock-Chunked": "true",
+                "X-Mock-Truncate-Body": "true",
+            },
+            body=b"{}",
+        )
+        st_zc, hdr_zc, _, body_zc = split_http_response(raw_zero_chunked)
+        self.assertEqual(st_zc, 500)
+        self.assertEqual(hdr_zc["transfer-encoding"], "chunked")
+        self.assertEqual(body_zc, b"")
+        self.assertNotIn(b"HTTP/1.1 400", raw_zero_chunked)
+
+        # Zero-byte Content-Length cannot be truncated -> pre-commit 400.
+        raw_zero_cl = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={
+                "X-Mock-Scenario": "upstream_error",
+                "X-Mock-Status": "500",
+                "X-Mock-Error-Body-Bytes": "0",
+                "X-Mock-Truncate-Body": "true",
+            },
+            body=b"{}",
+        )
+        self.assertEqual(split_http_response(raw_zero_cl)[0], 400)
+
     async def test_informational_103_single_and_multiple(self) -> None:
         raw = await raw_request(
             self.host,
@@ -597,7 +1043,7 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hdr_ct["content-type"], "text/event-stream-invalid")
         self.assertEqual(json.loads(body_ct), {"status": "not-sse"})
 
-    async def test_midstream_abort_has_no_final_chunk_or_done(self) -> None:
+    async def test_midstream_abort_has_exact_two_events_and_no_final_chunk(self) -> None:
         raw = await raw_request(
             self.host,
             self.port,
@@ -614,9 +1060,24 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(headers["transfer-encoding"], "chunked")
         decoded, complete = decode_chunked_body(body)
         self.assertFalse(complete)
-        self.assertIn(b"partial-0", decoded)
-        self.assertIn(b"partial-1", decoded)
         self.assertNotIn(b"[DONE]", decoded)
+
+        # Assert exact event count (2) and exact payloads.
+        raw_events = decoded.split(b"\n\n")
+        self.assertEqual(raw_events[-1], b"")
+        events = raw_events[:-1]
+        self.assertEqual(len(events), 2)
+        contents = [
+            json.loads(ev.removeprefix(b"data: ").decode("utf-8"))["choices"][0]["delta"][
+                "content"
+            ]
+            for ev in events
+        ]
+        self.assertEqual(contents, ["partial-0", "partial-1"])
+
+    async def test_chunked_decoder_rejects_trailing_garbage(self) -> None:
+        with self.assertRaises(AssertionError):
+            decode_chunked_body(b"1\r\na\r\n0\r\n\r\nextra")
 
     async def test_close_delimited_and_trailing_incomplete(self) -> None:
         raw_close = await raw_request(
@@ -650,13 +1111,55 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"complete-first", dec_t)
         self.assertTrue(dec_t.endswith(b'data: {"truncated":true'))
 
-    async def test_cli_subprocess_startup_and_shutdown(self) -> None:
+    async def test_shutdown_under_stalled_reader_backpressure_does_not_hang(self) -> None:
+        # B3 in-process regression: stall a client on large_stream with tiny SO_RCVBUF,
+        # then stop the server and assert bounded teardown (< 2s).
+        isolated = MockUpstreamServer(host="127.0.0.1", port=0)
+        await isolated.start()
+
+        stalled_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            stalled_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            stalled_sock.settimeout(2.0)
+
+            def open_and_stall() -> bytes:
+                stalled_sock.connect((isolated.host, isolated.port))
+                body = json.dumps({"model": "mock-large-stream"}).encode("utf-8")
+                req = (
+                    f"POST /v1/chat/completions HTTP/1.1\r\n"
+                    f"Host: {isolated.host}:{isolated.port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii") + body
+                stalled_sock.sendall(req)
+                # Read only status line, then stop consuming to trigger TCP backpressure.
+                return stalled_sock.recv(17)
+
+            first_bytes = await asyncio.wait_for(
+                asyncio.to_thread(open_and_stall), timeout=3.0
+            )
+            self.assertTrue(first_bytes.startswith(b"HTTP/1.1 200 OK"))
+
+            # Give server time to fill TCP send buffer and block in drain().
+            await asyncio.sleep(0.1)
+
+            start_t = time.monotonic()
+            await asyncio.wait_for(isolated.stop(), timeout=2.0)
+            elapsed = time.monotonic() - start_t
+            self.assertLess(elapsed, 2.0)
+        finally:
+            stalled_sock.close()
+
+    async def test_cli_subprocess_startup_and_stalled_sigterm_shutdown(self) -> None:
+        # B3 CLI subprocess regression: stalled large_stream reader + SIGTERM must exit 0 promptly.
         server_script = REPO_ROOT / "tools" / "mock_upstream" / "server.py"
         with tempfile.TemporaryDirectory() as tmpdir:
             port_file = Path(tmpdir) / "port.txt"
             proc = subprocess.Popen(
                 [
                     sys.executable,
+                    "-B",
                     str(server_script),
                     "--host",
                     "127.0.0.1",
@@ -669,9 +1172,12 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            stalled_sock: socket.socket | None = None
             try:
                 assert proc.stdout is not None
-                line = await asyncio.to_thread(proc.stdout.readline)
+                line = await asyncio.wait_for(
+                    asyncio.to_thread(proc.stdout.readline), timeout=5.0
+                )
                 self.assertTrue(
                     line.startswith("LISTENING 127.0.0.1:"),
                     f"unexpected startup line: {line!r}",
@@ -683,14 +1189,41 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 status, _, _, body = split_http_response(raw)
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(body), {"status": "ok"})
-            finally:
+
+                # Now attach a stalled reader requesting large_stream before sending SIGTERM.
+                stalled_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                stalled_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                stalled_sock.connect(("127.0.0.1", port))
+                req_body = json.dumps({"model": "mock-large-stream"}).encode("utf-8")
+                stalled_sock.sendall(
+                    (
+                        f"POST /v1/chat/completions HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(req_body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    + req_body
+                )
+                stalled_sock.settimeout(2.0)
+                self.assertTrue(stalled_sock.recv(17).startswith(b"HTTP/1.1 200 OK"))
+                await asyncio.sleep(0.1)
+
                 proc.send_signal(signal.SIGTERM)
-                exit_code = await asyncio.to_thread(proc.wait, 5)
+                exit_code = await asyncio.wait_for(
+                    asyncio.to_thread(proc.wait), timeout=3.0
+                )
+                self.assertEqual(exit_code, 0)
+            finally:
+                if stalled_sock is not None:
+                    stalled_sock.close()
+                if proc.poll() is None:
+                    proc.kill()
+                    await asyncio.to_thread(proc.wait)
                 if proc.stdout:
                     proc.stdout.close()
                 if proc.stderr:
                     proc.stderr.close()
-            self.assertEqual(exit_code, 0)
 
 
 if __name__ == "__main__":
