@@ -1,0 +1,24 @@
+# Build directories
+build/
+cmake-build-*/
+out/
+
+# Editor / IDE / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+.cache/
+compile_commands.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Artifacts / logs
+*.log
+*.profraw
+*.profdata

@@ -1,0 +1,42 @@
+# FluxGate Agent Guide
+
+FluxGate is a **C++20 LLM Streaming Gateway & Cross-Event Text Redaction** project (`Boost.Asio` + `Boost.Beast` + `nlohmann::json`).
+
+## 1. Before Editing Any Code
+
+1. Read `docs/DESIGN.md` for architecture, state machine invariants, and scope boundaries.
+2. Read the active milestone spec under `specs/` (currently `specs/001-streaming-proxy/spec.md` and `tasks.md`).
+3. Keep changes proportional to the active task; do not invent speculative abstractions.
+
+## 2. Hard Scope Fence (Do Not Re-Introduce Cut Features)
+
+Unless the user explicitly updates `docs/DESIGN.md`, **never** add:
+- Upstream TLS connection pooling (use per-request upstream connections).
+- Automatic silent retries on non-idempotent `POST` requests after upstream acceptance.
+- Exact per-chunk real-time TPM accounting.
+- Dynamic TTFT-quantile routing weights.
+- MCP hot-reload / dynamic control-plane mutation.
+- LiteLLM benchmark comparisons or preset 5,000-concurrency claims.
+
+## 3. Three Engineering Iron Rules
+
+1. **State machine & ownership first**: Every async operation must fit the documented `Session` state machine, single-cleanup invariant, and explicit object lifetime rules. Never issue concurrent `async_write` on the same Beast stream, never bind multiple concurrent operations to a single `asio::cancellation_signal`, and guard timer completions with explicit state + generation checks.
+2. **Independent tests first**: Write failing counterexamples and independent tests (Python Mock upstream / differential oracle) before or alongside implementation. Never share core parsing or matching logic between C++ implementation and Python reference tests.
+3. **Evidence over adjectives**: Never claim performance, boundedness, or safety without reproducible commands, hard limits, and stated scope boundaries.
+
+## 4. Build, Code Quality & Verification Gates
+
+- Standard: C++20, single-threaded `asio::io_context` baseline first.
+- Warnings: Zero warnings under `-Wall -Wextra -Wpedantic -Wconversion -Werror` on project targets.
+- Tests: Never weaken, skip, or delete tests to make a build pass.
+- Required verification before reporting completion:
+  ```bash
+  ./scripts/check.sh
+  ```
+- Inspect actual `git status` and `git diff` plus real test output; never report unverified claims.
+
+## 5. Multi-Agent (T3 Code) Workflow Rules
+
+- **Spec commit before worktree**: Commit any new or updated `spec.md` before delegating with `isolation: "worktree"`.
+- **Single writer**: Keep at most one writer in a shared workspace; use `isolation: "worktree"` for parallel writes.
+- **Independent review**: For milestone or high-risk reviews, invoke a fresh cross-provider `delegate_task` with explicit model & reasoning effort (`reasoningEffort` for Codex, `thought_level` for Antigravity). Read-only review tasks must leave `git status --porcelain` identical before and after review (no created, modified, or deleted files) and cite file/line/reproduction evidence.
