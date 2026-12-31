@@ -2337,7 +2337,7 @@ class MockUpstreamServer:
         tracker.mark_entered()
 
         eof_task = asyncio.create_task(_wait_for_eof(reader))
-        async def drain_or_eof() -> bool:
+        async def drain_or_eof(*, is_terminal: bool = False) -> bool:
             """Drain channel while racing against peer EOF; returns False if disconnected."""
             if eof_task.done() or reader.at_eof():
                 return False
@@ -2359,6 +2359,10 @@ class MockUpstreamServer:
                     await asyncio.gather(drain_task, return_exceptions=True)
             else:
                 await channel.drain()
+            # On the terminal [DONE] + 0\r\n\r\n write, once drain() completes cleanly,
+            # a prompt peer FIN/close after receiving the final chunk is normal completion.
+            if is_terminal:
+                return True
             return not (eof_task.done() or reader.at_eof())
 
         try:
@@ -2380,7 +2384,7 @@ class MockUpstreamServer:
 
             channel.write(encode_http_chunk(b"data: [DONE]\n\n"))
             channel.write(FINAL_HTTP_CHUNK)
-            if not await drain_or_eof():
+            if not await drain_or_eof(is_terminal=True):
                 tracker.mark_aborted()
                 return
             tracker.mark_completed()

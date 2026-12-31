@@ -2,8 +2,14 @@
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#elif defined(__linux__)
+#include <fstream>
+#endif
 
 #include <algorithm>
 #include <boost/asio/co_spawn.hpp>
@@ -24,6 +30,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "fluxgate/admission.hpp"
 #include "fluxgate/server.hpp"
@@ -54,8 +61,37 @@ static_assert(!std::is_move_constructible_v<AdmissionController>);
 static_assert(!std::is_move_assignable_v<AdmissionController>);
 
 std::size_t independent_open_fd_count() {
+#if defined(__APPLE__)
+  // With buffer == nullptr, XNU returns an upper-bound size (with headroom);
+  // pass an actual buffer to retrieve the exact number of open descriptors.
+  const int estimated = ::proc_pidinfo(::getpid(), PROC_PIDLISTFDS, 0, nullptr, 0);
+  if (estimated > 0) {
+    std::vector<proc_fdinfo> entries(static_cast<std::size_t>(estimated) / sizeof(proc_fdinfo) +
+                                     16);
+    const int used = ::proc_pidinfo(::getpid(), PROC_PIDLISTFDS, 0, entries.data(),
+                                    static_cast<int>(entries.size() * sizeof(proc_fdinfo)));
+    if (used >= 0) {
+      return static_cast<std::size_t>(used) / sizeof(proc_fdinfo);
+    }
+  }
+#endif
+  int limit = 4096;
+#if defined(__linux__)
+  // Linux guarantees every open descriptor index is strictly less than FDSize.
+  std::ifstream status("/proc/self/status");
+  std::string line;
+  while (std::getline(status, line)) {
+    if (line.starts_with("FDSize:")) {
+      limit = std::stoi(line.substr(7));
+      break;
+    }
+  }
+#else
   const long max_fds = ::sysconf(_SC_OPEN_MAX);
-  const int limit = max_fds > 0 ? static_cast<int>(std::min<long>(max_fds, 65536)) : 4096;
+  if (max_fds > 0) {
+    limit = static_cast<int>(std::min<long>(max_fds, 65536));
+  }
+#endif
   std::size_t open = 0;
   for (int fd = 0; fd < limit; ++fd) {
     if (::fcntl(fd, F_GETFD) != -1) {
@@ -348,18 +384,28 @@ TEST_F(SessionTest, FourByteHeadTimeoutSendsBodyWhileFragmentedFiveByteSuppresse
   check_response(http::status::request_timeout, "invalid_request_error");
   EXPECT_EQ(stats->to_json(*admission).at("close_reasons").at("request_read_timeout"), 1);
 
-  // Fragment "HEAD " one byte at a time across separate reads, then stall.
+  // Fragment "HEAD " one byte at a time across 5 separate synchronized reads, then stall.
   io.restart();
+  asio::io_context resume{1};
   client = tcp::socket(io);
   closed = 0;
   finished = false;
-  config.request_read_timeout_ms = 80;
-  start({});
+  config.request_read_timeout_ms = 100;
+  start({}, {}, &resume);
   for (const char ch : std::string_view("HEAD ")) {
+    ASSERT_EQ(resume.run_one_for(2s), 1U);  // Session issues async_read_some on io.
     asio::write(client, asio::buffer(&ch, 1));
-    io.poll();
+    ASSERT_EQ(io.run_one_for(2s), 1U);  // 1-byte read completes and posts continuation to resume.
   }
-  io.run_for(2s);
+  ASSERT_EQ(resume.run_one_for(2s), 1U);  // Session records head_request_ and awaits next byte.
+  // Allow RequestRead timeout to fire on io and finish writing bodyless 408.
+  const auto head_deadline = std::chrono::steady_clock::now() + 2s;
+  while ((!finished || closed == 0) && std::chrono::steady_clock::now() < head_deadline) {
+    resume.poll();
+    io.run_one_for(50ms);
+  }
+  resume.poll();
+  io.poll();
   check_response(http::status::request_timeout, {});
   EXPECT_EQ(stats->to_json(*admission).at("close_reasons").at("request_read_timeout"), 2);
 }
@@ -369,7 +415,18 @@ TEST_F(SessionTest, BufferedWriteErrorOverridesRateLimitCloseReasonButKeepsRejec
   asio::io_context resume{1};
   config.rpm_limit = 1;
   config.rpm_burst = 1;
-  start({}, {}, &resume);
+  tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
+  client.connect(listener.local_endpoint());
+  auto server_socket = listener.accept();
+  const int server_fd = server_socket.native_handle();
+  admission = std::make_shared<AdmissionController>(config);
+  auto session = std::make_shared<Session>(std::move(server_socket), config, admission, stats,
+                                           nullptr, [this](const auto&) { ++closed; });
+  lifetime = session;
+  asio::co_spawn(resume, session->run(), [this, session](std::exception_ptr error) {
+    EXPECT_FALSE(error);
+    finished = true;
+  });
   // Pre-consume the sole token for anonymous traffic.
   auto spent = admission->try_admit({});
   ASSERT_EQ(spent.status, AdmissionStatus::Admitted);
@@ -380,9 +437,13 @@ TEST_F(SessionTest, BufferedWriteErrorOverridesRateLimitCloseReasonButKeepsRejec
       "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
   asio::write(client, asio::buffer(post));
   ASSERT_EQ(io.run_one_for(2s), 1U);  // Complete read and queue resumption on resume.
-  // Force an immediate TCP RST so the upcoming 429 write fails deterministically.
+  // Force an immediate TCP RST and wait until the kernel delivers it to downstream_.
   client.set_option(asio::socket_base::linger(true, 0));
   client.close();
+  pollfd pfd{};
+  pfd.fd = server_fd;
+  pfd.events = POLLIN | POLLERR | POLLHUP;
+  ASSERT_EQ(::poll(&pfd, 1, 1000), 1);
 
   const auto deadline = std::chrono::steady_clock::now() + 2s;
   while (!finished && std::chrono::steady_clock::now() < deadline) {
@@ -426,24 +487,39 @@ TEST_F(SessionTest, PathACoalescedTrailingBytesDiscardedAndDisconnectStillCancel
   }
   ASSERT_TRUE(accepted);
 
+  // Use async_read on the single-threaded io_context so Session's write cannot deadlock.
   boost::beast::flat_buffer upstream_req_buf;
   http::request<http::string_body> forwarded;
-  http::read(upstream_peer, upstream_req_buf, forwarded);
+  bool req_read_done = false;
+  http::async_read(upstream_peer, upstream_req_buf, forwarded, [&](auto ec, auto) {
+    ASSERT_FALSE(ec);
+    req_read_done = true;
+  });
+  while (!req_read_done && io.run_one_until(deadline)) {
+  }
+  ASSERT_TRUE(req_read_done);
   EXPECT_EQ(forwarded.body(), body);
 
-  // Send 200 text/event-stream + one role event, then stall.
+  // Send 200 text/event-stream + one role event asynchronously, then stall.
   constexpr std::string_view head_and_role =
       "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
       "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
       "21\r\ndata: {\"delta\":{\"role\":\"user\"}}\n\n\r\n";
-  asio::write(upstream_peer, asio::buffer(head_and_role));
+  bool wrote_role = false;
+  asio::async_write(upstream_peer, asio::buffer(head_and_role), [&](auto ec, auto) {
+    ASSERT_FALSE(ec);
+    wrote_role = true;
+  });
+  while (!wrote_role && io.run_one_until(deadline)) {
+  }
+  ASSERT_TRUE(wrote_role);
 
   // Drive io until client receives the headers + first chunk.
   std::string received;
   client.non_blocking(true);
   while (received.find("role") == std::string::npos &&
          std::chrono::steady_clock::now() < deadline) {
-    io.poll();
+    io.run_one_for(20ms);
     char tmp[256];
     boost::system::error_code ec;
     const auto n = client.read_some(asio::buffer(tmp), ec);
@@ -453,16 +529,25 @@ TEST_F(SessionTest, PathACoalescedTrailingBytesDiscardedAndDisconnectStillCancel
   }
   ASSERT_NE(received.find("role"), std::string::npos);
 
-  // Close client cleanly: because Path A coalesced bytes were discarded, MSG_PEEK must
-  // still observe EOF and cancel upstream promptly.
-  client.close();
-  io.run_for(2s);
-  EXPECT_TRUE(finished);
-  EXPECT_EQ(closed, 1);
-
+  // Start async EOF observation on upstream_peer with a bounded deadline, then close client.
   char eof_byte = 0;
+  bool upstream_eof_done = false;
   boost::system::error_code upstream_ec;
-  EXPECT_EQ(upstream_peer.read_some(asio::buffer(&eof_byte, 1), upstream_ec), 0U);
+  std::size_t upstream_read_n = 0;
+  upstream_peer.async_read_some(asio::buffer(&eof_byte, 1), [&](auto ec, std::size_t n) {
+    upstream_ec = ec;
+    upstream_read_n = n;
+    upstream_eof_done = true;
+  });
+
+  client.close();
+  const auto close_deadline = std::chrono::steady_clock::now() + 2s;
+  while ((!finished || !upstream_eof_done) && io.run_one_until(close_deadline)) {
+  }
+  ASSERT_TRUE(finished);
+  ASSERT_TRUE(upstream_eof_done);
+  EXPECT_EQ(closed, 1);
+  EXPECT_EQ(upstream_read_n, 0U);
   EXPECT_TRUE(upstream_ec == asio::error::eof || upstream_ec == asio::error::connection_reset);
   EXPECT_EQ(stats->to_json(*admission).at("close_reasons").at("client_disconnected"), 1);
 }
@@ -503,18 +588,27 @@ TEST_F(SessionTest, StreamIdleTimerDisarmedDuringSlowDownstreamWrite) {
   while (!accepted && io.run_one_until(deadline)) {
   }
   ASSERT_TRUE(accepted);
+  upstream_peer.set_option(asio::socket_base::send_buffer_size(4096));
 
+  // Async read forwarded request on the single-threaded io_context (no blocking deadlock).
   boost::beast::flat_buffer req_buf;
   http::request<http::string_body> forwarded;
-  http::read(upstream_peer, req_buf, forwarded);
+  bool req_read_done = false;
+  http::async_read(upstream_peer, req_buf, forwarded, [&](auto ec, auto) {
+    ASSERT_FALSE(ec);
+    req_read_done = true;
+  });
+  while (!req_read_done && io.run_one_until(deadline)) {
+  }
+  ASSERT_TRUE(req_read_done);
 
-  // Build 4 MiB of valid SSE events inside a chunked stream so downstream async_write
-  // definitely blocks on the small loopback buffers while client stays unread.
+  // Build 8 MiB of valid SSE events inside a chunked stream so downstream async_write
+  // definitely stalls on bounded loopback buffers while client stays unread.
   const std::string event = "data: " + std::string(4080, 'x') + "\n\n";
   std::ostringstream hdr_stream;
   hdr_stream << std::hex << event.size() << "\r\n";
   const std::string one_chunk = hdr_stream.str() + event + "\r\n";
-  constexpr std::size_t total_events = 1024;
+  constexpr std::size_t total_events = 2048;
   std::string upstream_wire =
       "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
       "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
@@ -537,29 +631,35 @@ TEST_F(SessionTest, StreamIdleTimerDisarmedDuringSlowDownstreamWrite) {
   EXPECT_FALSE(finished);
   EXPECT_FALSE(upstream_done);
 
-  // Now drain client completely while driving io.
+  // Drain client completely through EOF under an explicit deadline.
   client.non_blocking(true);
   std::size_t client_bytes = 0;
+  bool client_eof = false;
   char buf[65536];
   const auto drain_deadline = std::chrono::steady_clock::now() + 5s;
-  while (!finished && std::chrono::steady_clock::now() < drain_deadline) {
+  while ((!finished || !client_eof) && std::chrono::steady_clock::now() < drain_deadline) {
     io.poll();
-    boost::system::error_code ec;
-    const auto n = client.read_some(asio::buffer(buf), ec);
-    if (n > 0) {
-      client_bytes += n;
-    } else if (ec == asio::error::eof) {
-      break;
-    } else if (ec == asio::error::would_block || ec == asio::error::try_again) {
-      io.run_one_for(50ms);
-    } else {
-      FAIL() << "unexpected client read error: " << ec.message();
-      break;
+    if (!client_eof) {
+      boost::system::error_code ec;
+      const auto n = client.read_some(asio::buffer(buf), ec);
+      if (n > 0) {
+        client_bytes += n;
+        continue;
+      }
+      if (ec == asio::error::eof) {
+        client_eof = true;
+        continue;
+      }
+      if (ec && ec != asio::error::would_block && ec != asio::error::try_again) {
+        FAIL() << "unexpected client read error: " << ec.message();
+        break;
+      }
     }
+    io.run_one_for(20ms);
   }
-  io.run_for(2s);
   EXPECT_TRUE(upstream_done);
   EXPECT_TRUE(finished);
+  EXPECT_TRUE(client_eof);
   EXPECT_EQ(closed, 1);
   EXPECT_GT(client_bytes, total_events * event.size());
   const auto snapshot = stats->to_json(*admission);

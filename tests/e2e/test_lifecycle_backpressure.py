@@ -200,29 +200,6 @@ def expected_burst_event(seq: int, event_bytes: int, model: str = "mock-burst_st
     return raw
 
 
-async def read_chunk_allow_post_terminator_reset(reader):
-    """Path B chunk reader: allows ECONNRESET ONLY after exact 0 CRLF CRLF terminator."""
-    line = await reader.readline()
-    if not line:
-        return None
-    if not re.fullmatch(rb"[0-9a-fA-F]+\r\n", line):
-        raise ValueError(f"invalid chunk size: {line!r}")
-    size = int(line, 16)
-    if size == 0 and line != b"0\r\n":
-        raise ValueError("noncanonical final chunk")
-    data = await reader.readexactly(size)
-    if await reader.readexactly(2) != b"\r\n":
-        raise ValueError("missing chunk CRLF")
-    if size == 0:
-        try:
-            trailing = await reader.read(1)
-        except ConnectionResetError:
-            return b""
-        if trailing:
-            raise ValueError("trailing bytes after HTTP message")
-    return data
-
-
 def parse_ps_cputime(text: str) -> float:
     """Parse `ps -o time=` format ([DD-]HH:MM:SS[.cc] or MM:SS[.cc]) to seconds."""
     token = text.strip()
@@ -332,8 +309,13 @@ class RawBlockingSocket:
             headers[name.lower()] = value.strip(" \t")
         return int(match[1]), headers
 
-    def read_chunk(self, *, timeout: float = 5.0) -> bytes | None:
-        """Read one HTTP chunk; returns b'' on clean 0 CRLF CRLF + EOF, None on early EOF."""
+    def read_chunk(self, *, timeout: float = 5.0, allow_post_terminator_reset: bool = False) -> bytes | None:
+        """Read one HTTP chunk; returns b'' on clean 0 CRLF CRLF + EOF, None on early EOF.
+
+        When `allow_post_terminator_reset=True`, accepts `ConnectionResetError` ONLY after
+        reading and validating the complete canonical `0\\r\\n\\r\\n` terminator with an empty
+        local buffer (for Linux Path B unread-kernel-bytes close semantics).
+        """
         try:
             line = self.read_until(b"\r\n", timeout=timeout)
         except EOFError:
@@ -351,7 +333,12 @@ class RawBlockingSocket:
             # Reject any trailing data already buffered OR arriving on the socket.
             if self.buf:
                 raise ValueError(f"trailing buffered bytes after final chunk: {bytes(self.buf)!r}")
-            remaining = self._recv_more(1, timeout)
+            try:
+                remaining = self._recv_more(1, timeout)
+            except ConnectionResetError:
+                if allow_post_terminator_reset:
+                    return b""
+                raise
             if remaining:
                 raise ValueError(f"trailing bytes after final chunk: {remaining!r}")
             return b""
@@ -516,9 +503,9 @@ class LifecycleHelperTests(BaseWireCase):
             with self.assertRaisesRegex(ValueError, "trailing buffered bytes"):
                 wrapper.read_chunk(timeout=0.5)
 
-            # Verify read_all_remaining propagates TimeoutError on an open silent socket.
+            # Verify read_all_remaining propagates TimeoutError / socket.timeout on an open silent socket.
             wrapper.buf = bytearray()
-            with self.assertRaises(TimeoutError):
+            with self.assertRaises((TimeoutError, socket.timeout)):
                 wrapper.read_all_remaining(timeout=0.05)
         finally:
             s1.close()
@@ -977,8 +964,8 @@ class LifecycleBackpressureTests(BaseWireCase):
             self.assert_stream_head(*await asyncio.wait_for(read_head(reader), 2))
             role_chunk = await asyncio.wait_for(read_chunk(reader), 2)
             self.assertEqual(event_json(role_chunk)["choices"][0]["delta"], {"role": "assistant"})
-            t_start = time.monotonic()
             cpu_before = get_process_cpu_seconds(self.proxy_process.pid)
+            t_start = time.monotonic()
             content_chunk = await asyncio.wait_for(read_chunk(reader), 3)
             self.assertEqual(event_json(content_chunk)["choices"][0]["delta"], {"content": "path-a-ok"})
             self.assertEqual(await asyncio.wait_for(read_chunk(reader), 2), DONE)
@@ -1019,12 +1006,15 @@ class LifecycleBackpressureTests(BaseWireCase):
                 writer.close()
 
         # Path B: unexpected bytes sent onto the socket AFTER POST body during upstream wait.
-        # Per Spec 002 §1.3, Linux may emit TCP RST on close when kernel recv buffer has unread
-        # data, so accept ECONNRESET ONLY after verifying every event and canonical 0\r\n\r\n.
+        # Use RawBlockingSocket (explicit local receive buffer) so buffered terminal chunks are
+        # validated BEFORE observing any Linux post-terminator TCP RST (Spec 002 §1.3).
         raw_req_b = request(self.port, chat_body("role_then_stall", stall_ms=600, content="path-b-ok"))
-        async with connection(self.port, raw_req_b) as (reader, writer):
-            self.assert_stream_head(*await asyncio.wait_for(read_head(reader), 2))
-            role_chunk = await asyncio.wait_for(read_chunk_allow_post_terminator_reset(reader), 2)
+        sock_b = await asyncio.to_thread(RawBlockingSocket, self.port, rcvbuf=65536)
+        try:
+            await asyncio.to_thread(sock_b.send_all, raw_req_b)
+            status_b, headers_b = await asyncio.to_thread(sock_b.read_head, timeout=2.0)
+            self.assert_stream_head(status_b, headers_b)
+            role_chunk = await asyncio.to_thread(sock_b.read_chunk, timeout=2.0)
             self.assertEqual(event_json(role_chunk)["choices"][0]["delta"], {"role": "assistant"})
             await poll_until(
                 self.mock_stats,
@@ -1032,23 +1022,29 @@ class LifecycleBackpressureTests(BaseWireCase):
                 timeout=2.0,
             )
             # Inject kernel-resident trailing bytes while FluxGate is waiting on upstream.
-            writer.write(b"UNEXPECTED_PIPELINED_BYTES\r\n")
-            await asyncio.wait_for(writer.drain(), 2)
+            await asyncio.to_thread(sock_b.send_all, b"UNEXPECTED_PIPELINED_BYTES\r\n")
 
-            t_start = time.monotonic()
             cpu_before = get_process_cpu_seconds(self.proxy_process.pid)
-            content_chunk = await asyncio.wait_for(read_chunk_allow_post_terminator_reset(reader), 3)
-            self.assertEqual(event_json(content_chunk)["choices"][0]["delta"], {"content": "path-b-ok"})
-            self.assertEqual(
-                await asyncio.wait_for(read_chunk_allow_post_terminator_reset(reader), 2), DONE
-            )
-            self.assertEqual(
-                await asyncio.wait_for(read_chunk_allow_post_terminator_reset(reader), 2), b""
+            t_start = time.monotonic()
+
+            def read_path_b_tail():
+                content = sock_b.read_chunk(timeout=3.0, allow_post_terminator_reset=True)
+                done = sock_b.read_chunk(timeout=2.0, allow_post_terminator_reset=True)
+                term = sock_b.read_chunk(timeout=2.0, allow_post_terminator_reset=True)
+                return content, done, term
+
+            content_chunk, done_chunk, term_chunk = await asyncio.wait_for(
+                asyncio.to_thread(read_path_b_tail), 5.0
             )
             wall_b = time.monotonic() - t_start
             cpu_delta_b = get_process_cpu_seconds(self.proxy_process.pid) - cpu_before
+            self.assertEqual(event_json(content_chunk)["choices"][0]["delta"], {"content": "path-b-ok"})
+            self.assertEqual(done_chunk, DONE)
+            self.assertEqual(term_chunk, b"")
             self.assertGreaterEqual(wall_b, 0.40, f"Path B window too short: {wall_b:.3f}s")
             self.assertLess(cpu_delta_b, 0.15, f"Path B busy-spun: cpu_delta={cpu_delta_b:.3f}s")
+        finally:
+            sock_b.close()
 
         stats = await poll_until(
             self.proxy_stats,

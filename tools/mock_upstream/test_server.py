@@ -1973,28 +1973,52 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             reset_task = asyncio.create_task(self.server.reset_all())
             await asyncio.wait_for(entered_cleanup.wait(), timeout=2.0)
 
-            # While reset_all() is awaiting old-generation cleanup, run a brand-new POST.
-            new_raw = await raw_request(
-                self.host,
-                self.port,
-                "POST",
-                "/v1/chat/completions",
-                headers={"Content-Type": "application/json"},
-                body=json.dumps({"model": "mock-basic"}).encode("utf-8"),
-            )
-            self.assertEqual(split_http_response(new_raw)[0], 200)
+            # While reset_all() is awaiting old-generation cleanup, open and HOLD a brand-new
+            # lockstep stream so it stays in `_active_data_streams` across reset_all() completion.
+            # Against the old buggy reset_all(), this active stream would be aborted!
+            new_client = await self._open_lockstep("post-reset-active", events=1, step_timeout_ms=5000)
+            try:
+                head = await new_client.read_until(b"\r\n\r\n")
+                self.assertTrue(head.startswith(b"HTTP/1.1 200 OK"))
+                first_chunk = await new_client.read_one_http_chunk()
+                chunk_obj = json.loads(first_chunk[6:-2].decode("utf-8"))
+                gen, seq = parse_lockstep_chunk_id(chunk_obj["id"])
+                self.assertEqual(seq, 0)
+                await self._wait_stats(lambda s: s["active_connections"] == 1)
 
-            release_cleanup.set()
-            await asyncio.wait_for(reset_task, timeout=2.0)
-            if not orig_task.done():
-                orig_task.cancel()
-                await asyncio.gather(orig_task, return_exceptions=True)
+                # Release the old cleanup barrier and let reset_all() finish while new_client is active!
+                release_cleanup.set()
+                await asyncio.wait_for(reset_task, timeout=2.0)
+                if not orig_task.done():
+                    orig_task.cancel()
+                    await asyncio.gather(orig_task, return_exceptions=True)
+
+                # New-generation stream MUST still be alive and un-aborted after reset_all()!
+                mid = await self._get_stats()
+                self.assertEqual(mid["active_connections"], 1)
+                self.assertEqual(mid["aborted_streams"], 0)
+                self.assertEqual(mid["total_connections"], 1)
+
+                # Acknowledge the new-generation lockstep stream and confirm clean completion.
+                ack_raw = await raw_request(
+                    self.host,
+                    self.port,
+                    "POST",
+                    "/_control/lockstep/ack",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"id": "post-reset-active", "generation": gen, "seq": 0}).encode("utf-8"),
+                )
+                self.assertEqual(split_http_response(ack_raw)[0], 200)
+                self.assertEqual(await new_client.read_one_http_chunk(), b"data: [DONE]\n\n")
+                self.assertEqual(await new_client.read_one_http_chunk(), b"")
+            finally:
+                await new_client.close()
 
             stats = await self._wait_stats(lambda s: s["active_connections"] == 0)
             self.assertEqual(stats["total_connections"], 1)
             self.assertEqual(stats["completed_streams"], 1)
             self.assertEqual(stats["aborted_streams"], 0)
-            self.assertEqual(stats["scenarios"], {"basic": 1})
+            self.assertEqual(stats["scenarios"], {"lockstep": 1})
         finally:
             await client.close()
 
