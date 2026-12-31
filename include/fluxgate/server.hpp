@@ -9,6 +9,8 @@
 
 namespace fluxgate {
 
+class AdmissionController;
+class GatewayStats;
 class Session;
 
 // The server and its accept handler live on the same io_context as all sessions.
@@ -23,7 +25,10 @@ class Server {
 
   const Config config_;
   boost::asio::ip::tcp::acceptor acceptor_;
-  std::unordered_set<std::shared_ptr<Session>> sessions_;
+  const std::shared_ptr<AdmissionController> admission_;
+  const std::shared_ptr<GatewayStats> stats_;
+  using Sessions = std::unordered_set<std::shared_ptr<Session>>;
+  std::shared_ptr<Sessions> sessions_ = std::make_shared<Sessions>();
 };
 
 }  // namespace fluxgate

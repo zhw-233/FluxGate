@@ -1,6 +1,7 @@
 #include "fluxgate/session.hpp"
 
 #include <algorithm>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/connect.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -8,7 +9,9 @@
 #include <boost/beast/core/string.hpp>
 #include <boost/beast/http.hpp>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
+#include <exception>
 #include <initializer_list>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -28,23 +31,41 @@ using asio::use_awaitable;
 using asio::ip::tcp;
 using boost::system::error_code;
 using boost::system::system_error;
+using std::chrono::milliseconds;
 
-namespace {
+// After the streaming commit the reader itself owns the claim. All other reads
+// must yield to a timeout writer, even when their completion was queued with success.
+bool Session::read_retired() const noexcept {
+  return closed_ || (response_claim_.claimed() && state_ != State::Streaming);
+}
 
-constexpr auto chat_path = "/v1/chat/completions";
-constexpr unsigned max_interim_responses = 4;
-
-asio::awaitable<bool> read_more(tcp::socket& stream, beast::flat_buffer& buffer) {
+asio::awaitable<bool> Session::read_more(tcp::socket& stream, beast::flat_buffer& buffer) {
   const auto size = std::min(http_read_size, buffer.max_size() - buffer.size());
   if (size == 0) {
     throw system_error(http::error::buffer_overflow);
   }
+  const bool idle = state_ == State::Relaying || state_ == State::Streaming;
+  if (idle) {
+    timer_.arm(TimerPhase::StreamIdle, milliseconds(config_.stream_idle_timeout_ms),
+               [self = shared_from_this(), expected = state_] {
+                 if (self->closed_ || self->state_ != expected) {
+                   return;
+                 }
+                 if (expected == State::Streaming) {
+                   self->close_once(CloseReason::StreamIdleTimeout);
+                 } else {
+                   self->pre_commit_timeout();
+                 }
+               });
+  }
   error_code ec;
   const auto received = co_await stream.async_read_some(buffer.prepare(size),
                                                         asio::redirect_error(use_awaitable, ec));
-  // stop() can close the socket after a successful completion was queued.
-  if (!stream.is_open()) {
-    throw system_error(asio::error::operation_aborted);
+  if (read_retired()) {
+    co_return false;  // Do not disarm the timeout response's write timer.
+  }
+  if (idle) {
+    timer_.disarm();
   }
   if (ec == asio::error::eof) {
     co_return false;
@@ -57,15 +78,26 @@ asio::awaitable<bool> read_more(tcp::socket& stream, beast::flat_buffer& buffer)
 }
 
 template <class Parser>
-asio::awaitable<void> read_header(tcp::socket& stream, beast::flat_buffer& buffer, Parser& parser,
-                                  std::size_t limit) {
+asio::awaitable<void> Session::read_header(tcp::socket& stream, beast::flat_buffer& buffer,
+                                           Parser& parser, std::size_t limit) {
   RawHeaderBudget budget(limit);
   std::size_t scanned = 0;
   for (;;) {
-    if (scanned == buffer.size() && !(co_await read_more(stream, buffer))) {
-      throw system_error(http::error::partial_message);
+    if (scanned == buffer.size()) {
+      const bool received = co_await read_more(stream, buffer);
+      if (closed_ || response_claim_.claimed()) {
+        co_return;
+      }
+      if (!received) {
+        throw system_error(http::error::partial_message);
+      }
     }
     const auto* data = static_cast<const char*>(buffer.data().data());
+    // Preserve the method before any possible suspension or header parse error.
+    // This also covers a fragmented HEAD followed by a request-read timeout.
+    if (state_ == State::ReadingClientRequest && scanned < 5 && buffer.size() >= 5) {
+      head_request_ = std::string_view(data, 5) == "HEAD ";
+    }
     const auto result = budget.consume({data + scanned, buffer.size() - scanned});
     scanned = result.header_bytes;
     if (result.status == RawHeaderBudget::Status::Overflow) {
@@ -104,13 +136,17 @@ asio::awaitable<void> read_header(tcp::socket& stream, beast::flat_buffer& buffe
 // Keep put() inside the coroutine. Boost 1.83 can throw length_error when inserting
 // trailers, which would otherwise escape a composed read's completion handler.
 template <class Parser>
-asio::awaitable<void> read_body_some(tcp::socket& stream, beast::flat_buffer& buffer,
-                                     Parser& parser, std::size_t input_limit) {
+asio::awaitable<void> Session::read_body_some(tcp::socket& stream, beast::flat_buffer& buffer,
+                                              Parser& parser, std::size_t input_limit) {
   error_code ec;
   std::size_t minimum = 1;
   for (;;) {
     while (buffer.size() < minimum) {
-      if (!(co_await read_more(stream, buffer))) {
+      const bool received = co_await read_more(stream, buffer);
+      if (read_retired()) {
+        co_return;
+      }
+      if (!received) {
         parser.put_eof(ec);
         if (ec) {
           throw system_error(ec);
@@ -136,6 +172,11 @@ asio::awaitable<void> read_body_some(tcp::socket& stream, beast::flat_buffer& bu
     }
   }
 }
+
+namespace {
+
+constexpr auto chat_path = "/v1/chat/completions";
+constexpr unsigned max_interim_responses = 4;
 
 bool valid_authority(beast::string_view value) {
   if (value.empty()) {
@@ -217,61 +258,180 @@ void copy_fields(const http::fields& from, http::fields& to,
   }
 }
 
-asio::awaitable<std::string_view> read_slice(tcp::socket& stream, beast::flat_buffer& buffer,
-                                             http::response_parser<http::buffer_body>& parser,
-                                             std::string& chunk) {
+http::response<http::string_body> error_response(http::status status) {
+  http::response<http::string_body> response(status, 11);
+  response.set(http::field::content_type, "application/json");
+  const bool gateway =
+      status == http::status::bad_gateway || status == http::status::gateway_timeout;
+  response.body() =
+      nlohmann::json{{"error",
+                      {{"message", std::string(response.reason())},
+                       {"type", gateway ? "gateway_error" : "invalid_request_error"}}}}
+          .dump();
+  return response;
+}
+
+}  // namespace
+
+asio::awaitable<std::string_view> Session::read_slice(ResponseParser& parser, std::string& chunk) {
   auto& body = parser.get().body();
   body.data = chunk.data();
   body.size = chunk.size();
   // For close-delimited bodies Beast charges the entire input span, even if
   // buffer_body only consumes a prefix. Present each byte exactly once.
-  co_await read_body_some(stream, buffer, parser,
-                          parser.need_eof() ? chunk.size() : buffer.max_size());
+  co_await read_body_some(upstream_, upstream_buf_, parser,
+                          parser.need_eof() ? chunk.size() : upstream_buf_.max_size());
+  if (read_retired()) {
+    co_return std::string_view{};
+  }
   co_return std::string_view(chunk.data(), chunk.size() - body.size);
 }
 
-}  // namespace
-
-Session::Session(tcp::socket downstream, const Config& config)
+Session::Session(tcp::socket downstream, const Config& config,
+                 std::shared_ptr<AdmissionController> admission,
+                 std::shared_ptr<GatewayStats> stats, std::shared_ptr<EndpointResolver> resolver,
+                 OnClose on_close)
     : config_(config),
       downstream_(std::move(downstream)),
       upstream_(downstream_.get_executor()),
-      resolver_(downstream_.get_executor()),
+      admission_(std::move(admission)),
+      stats_(std::move(stats)),
+      resolver_(resolver ? std::move(resolver)
+                         : std::make_shared<AsioEndpointResolver>(downstream_.get_executor())),
+      on_close_(std::move(on_close)),
+      timer_(downstream_.get_executor()),
       upstream_buf_(config_.max_upstream_header_bytes + http_read_size) {
   error_code ignored;
   downstream_.set_option(tcp::no_delay(true), ignored);
+  stats_->connection_opened();
+}
+
+Session::~Session() {
+  // The context may be destroyed without running outstanding handlers. The
+  // guard and sockets also release their resources via their destructors.
+  if (!closed_) {
+    stats_->connection_closed(CloseReason::InternalError);
+  }
 }
 
 void Session::stop() noexcept {
   close_once(CloseReason::ServerStopped);
 }
 
-bool Session::advance_state(State next) noexcept {
-  if (closed_) {
-    return false;
-  }
-  state_ = next;
-  return true;
+void Session::close_upstream() noexcept {
+  resolver_->cancel();
+  error_code ignored;
+  upstream_.shutdown(tcp::socket::shutdown_both, ignored);
+  upstream_.close(ignored);
 }
 
-void Session::close_once(CloseReason reason) noexcept {
+void Session::close_once(std::optional<CloseReason> reason) noexcept {
   if (closed_) {
     return;
   }
   closed_ = true;
   state_ = State::Closing;
-  close_reason_ = reason;
-  try {
-    resolver_.cancel();
-  } catch (...) {
-    // Asio may allocate a fresh cancellation token. Still close both sockets.
-  }
+  disconnect_watch_active_ = false;
+  timer_.disarm();
+  close_upstream();
   error_code ignored;
-  for (auto* socket : {&upstream_, &downstream_}) {
-    socket->shutdown(tcp::socket::shutdown_both, ignored);
-    socket->close(ignored);
-  }
+  downstream_.shutdown(tcp::socket::shutdown_both, ignored);
+  downstream_.close(ignored);
+  in_flight_guard_.release();
+  stats_->connection_closed(reason);
   state_ = State::Closed;
+  if (on_close_) {
+    try {
+      on_close_(shared_from_this());
+    } catch (...) {
+      // The server also unregisters closed sessions on coroutine completion.
+    }
+  }
+}
+
+void Session::watch_disconnect() {
+  downstream_.async_wait(tcp::socket::wait_read, [self = shared_from_this()](error_code ec) {
+    if (self->closed_ || !self->disconnect_watch_active_ || ec == asio::error::operation_aborted) {
+      return;
+    }
+    if (ec) {
+      self->close_once(CloseReason::ClientDisconnected);
+      return;
+    }
+    char byte = 0;
+    error_code peek_ec;
+    const auto bytes =
+        self->downstream_.receive(asio::buffer(&byte, 1), tcp::socket::message_peek, peek_ec);
+    if (peek_ec == asio::error::would_block || peek_ec == asio::error::try_again) {
+      self->watch_disconnect();
+    } else if (peek_ec || bytes == 0) {
+      self->close_once(CloseReason::ClientDisconnected);
+    } else {
+      // An unread pipelined byte would make every subsequent wait immediately ready.
+      self->disconnect_watch_active_ = false;
+    }
+  });
+}
+
+bool Session::claim_buffered() noexcept {
+  if (closed_ || !response_claim_.try_claim()) {
+    return false;
+  }
+  state_ = State::RejectingPreCommit;
+  disconnect_watch_active_ = false;
+  timer_.disarm();
+  return true;
+}
+
+void Session::pre_commit_timeout() {
+  const bool reading_request = state_ == State::ReadingClientRequest;
+  if (!claim_buffered()) {
+    return;
+  }
+  if (reading_request) {
+    // No downstream write or disconnect watch has been started in this phase.
+    error_code ignored;
+    downstream_.cancel(ignored);
+  } else {
+    // A blocking OS lookup can outlive the 504, both sockets and the slot.
+    close_upstream();
+    in_flight_guard_.release();
+  }
+  const auto status =
+      reading_request ? http::status::request_timeout : http::status::gateway_timeout;
+  const auto reason =
+      reading_request ? CloseReason::RequestReadTimeout : CloseReason::UpstreamTimeout;
+  try {
+    asio::co_spawn(downstream_.get_executor(), write_buffered(error_response(status), reason),
+                   [self = shared_from_this()](std::exception_ptr error) {
+                     if (error) {
+                       self->close_once(CloseReason::InternalError);
+                     }
+                   });
+  } catch (...) {
+    close_once(CloseReason::InternalError);
+  }
+}
+
+void Session::start_write_timer() {
+  timer_.arm(TimerPhase::DownstreamWrite, milliseconds(config_.downstream_write_timeout_ms),
+             [self = shared_from_this(), expected = state_] {
+               if (!self->closed_ && self->state_ == expected) {
+                 self->close_once(CloseReason::DownstreamWriteTimeout);
+               }
+             });
+}
+
+bool Session::finish_write(error_code ec) noexcept {
+  if (closed_) {
+    return false;
+  }
+  timer_.disarm();
+  if (ec) {
+    close_once(CloseReason::DownstreamError);
+    return false;
+  }
+  return true;
 }
 
 asio::awaitable<void> Session::run() {
@@ -289,12 +449,15 @@ asio::awaitable<void> Session::run() {
     // Older Beast releases throw for an unrepresentable header field.
     failure = http::error::bad_field;
   } catch (...) {
+    if (closed_ || (response_claim_.claimed() && state_ == State::RejectingPreCommit)) {
+      co_return;
+    }
     close_once(CloseReason::InternalError);
     throw;
   }
 
-  // Only pre-commit reads and upstream setup can produce a local HTTP error.
-  if (closed_) {
+  // A cancelled or late resolver/read may resume while the timeout write is pending.
+  if (closed_ || (response_claim_.claimed() && state_ == State::RejectingPreCommit)) {
     co_return;
   }
   switch (state_) {
@@ -308,35 +471,53 @@ asio::awaitable<void> Session::run() {
     case State::ConnectingUpstream:
     case State::SendingUpstreamRequest:
     case State::WaitingUpstreamHeaders:
+    case State::Relaying:
       co_return co_await send_json(http::status::bad_gateway);
     default:
-      close_once(CloseReason::DownstreamError);
+      close_once(CloseReason::InternalError);
   }
 }
 
 asio::awaitable<void> Session::send_json(http::status status, http::verb allow) {
-  Response response(status, 11);
-  response.set(http::field::content_type, "application/json");
+  auto response = error_response(status);
   if (allow != http::verb::unknown) {
     response.set(http::field::allow, http::to_string(allow));
   }
-  auto reason = CloseReason::NormalCompletion;
-  if (status == http::status::ok) {
-    response.body() = R"({"status":"ok"})";
-  } else {
-    const bool gateway = status == http::status::bad_gateway;
-    reason = gateway ? CloseReason::UpstreamError : CloseReason::RequestRejected;
-    response.body() =
-        nlohmann::json{{"error",
-                        {{"message", std::string(response.reason())},
-                         {"type", gateway ? "gateway_error" : "invalid_request_error"}}}}
-            .dump();
-  }
-  co_await send_buffered(response, reason);
+  return send_buffered(std::move(response), status == http::status::bad_gateway
+                                                ? CloseReason::UpstreamError
+                                                : CloseReason::RequestRejected);
 }
 
-asio::awaitable<void> Session::send_buffered(Response& response, CloseReason reason) {
-  if (!advance_state(State::RejectingPreCommit)) {
+asio::awaitable<void> Session::send_rate_limit(const AdmissionResult& result) {
+  const bool full = result.status == AdmissionStatus::MaxInFlightExceeded;
+  Response response(http::status::too_many_requests, 11);
+  response.set(http::field::content_type, "application/json");
+  response.set(http::field::retry_after, std::to_string(result.retry_after_seconds));
+  response.body() =
+      nlohmann::json{{"error",
+                      {{"message", full ? "Too many concurrent requests" : "Rate limit exceeded"},
+                       {"type", "rate_limit_error"},
+                       {"code", full ? "max_in_flight_exceeded" : "rpm_limit_exceeded"}}}}
+          .dump();
+  return send_buffered(std::move(response), CloseReason::RateLimited);
+}
+
+asio::awaitable<void> Session::send_buffered(Response response, std::optional<CloseReason> reason) {
+  if (!claim_buffered()) {
+    co_return;
+  }
+  try {
+    co_await write_buffered(std::move(response), reason);
+  } catch (...) {
+    // This coroutine owns the response, so a setup failure must also close it.
+    close_once(CloseReason::InternalError);
+    throw;
+  }
+}
+
+asio::awaitable<void> Session::write_buffered(Response response,
+                                              std::optional<CloseReason> reason) {
+  if (closed_) {
     co_return;
   }
   response.set(http::field::connection, "close");
@@ -347,27 +528,28 @@ asio::awaitable<void> Session::send_buffered(Response& response, CloseReason rea
     response.content_length(response.body().size());
   }
   error_code ec;
+  start_write_timer();
   co_await http::async_write(downstream_, response, asio::redirect_error(use_awaitable, ec));
-  close_once(ec ? CloseReason::DownstreamError : reason);
+  if (finish_write(ec)) {
+    close_once(reason);
+  }
 }
 
 asio::awaitable<void> Session::handle_request() {
-  if (!advance_state(State::ReadingClientRequest)) {
-    co_return;
-  }
+  state_ = State::ReadingClientRequest;
+  timer_.arm(TimerPhase::RequestRead, milliseconds(config_.request_read_timeout_ms),
+             [self = shared_from_this()] {
+               if (!self->closed_ && self->state_ == State::ReadingClientRequest) {
+                 self->pre_commit_timeout();
+               }
+             });
+  Request outbound(http::verb::post, chat_path, 11);
   {
     beast::flat_buffer buffer(config_.max_request_header_bytes + http_read_size);
     http::request_parser<http::string_body> parser;
-    try {
-      co_await read_header(downstream_, buffer, parser, config_.max_request_header_bytes);
-    } catch (...) {
-      // RFC 9112 §6.3: recognizable HEAD requests must not receive a body even on 400/431.
-      const std::string_view prefix(static_cast<const char*>(buffer.data().data()),
-                                    std::min<std::size_t>(buffer.size(), 5));
-      if (prefix == "HEAD ") {
-        head_request_ = true;
-      }
-      throw;
+    co_await read_header(downstream_, buffer, parser, config_.max_request_header_bytes);
+    if (closed_ || response_claim_.claimed()) {
+      co_return;
     }
     auto& request = parser.get();
     head_request_ = request.method() == http::verb::head;
@@ -375,65 +557,109 @@ asio::awaitable<void> Session::handle_request() {
         (request.count(http::field::host) != 1 || !valid_authority(request[http::field::host]))) {
       co_return co_await send_json(http::status::bad_request);
     }
-    const bool health = request.target() == "/healthz";
-    if (!health && request.target() != chat_path) {
+    const bool admin = request.target() == "/healthz" || request.target() == "/stats";
+    if (!admin && request.target() != chat_path) {
       co_return co_await send_json(http::status::not_found);
     }
-    const auto allowed = health ? http::verb::get : http::verb::post;
+    const auto allowed = admin ? http::verb::get : http::verb::post;
     if (request.method() != allowed) {
       co_return co_await send_json(http::status::method_not_allowed, allowed);
     }
-    if (health) {
-      co_return co_await send_json(http::status::ok);
+    if (admin) {
+      timer_.disarm();
+      Response response(http::status::ok, 11);
+      response.set(http::field::content_type, "application/json");
+      response.body() =
+          request.target() == "/stats" ? stats_->to_json(*admission_).dump() : R"({"status":"ok"})";
+      co_return co_await send_buffered(std::move(response), std::nullopt);
     }
     if (request.find(http::field::expect) != request.end()) {
       co_return co_await send_json(http::status::expectation_failed);
+    }
+    // Snapshot both identity and forwarded fields before Beast can merge trailers.
+    const auto key = extract_admission_key(request);
+    if (!key) {
+      co_return co_await send_json(http::status::bad_request);
     }
     parser.body_limit(config_.max_request_body_bytes);
     if (parser.content_length().value_or(0) > config_.max_request_body_bytes) {
       co_return co_await send_json(http::status::payload_too_large);
     }
-
-    http::request<http::string_body> outbound(http::verb::post, chat_path, 11);
     copy_fields(request, outbound,
                 {http::field::content_type, http::field::authorization, http::field::accept});
     while (!parser.is_done()) {
       co_await read_body_some(downstream_, buffer, parser, buffer.max_size());
+      if (closed_ || response_claim_.claimed()) {
+        co_return;
+      }
     }
+    timer_.disarm();
+    state_ = State::Admitting;
+    auto result = admission_->try_admit(*key);
+    stats_->record_admission(result.status);
+    if (result.status != AdmissionStatus::Admitted) {
+      co_return co_await send_rate_limit(result);
+    }
+    in_flight_guard_ = std::move(result.guard);
     outbound.body() = std::move(request.body());
-    const auto& host = config_.upstream_host;
-    const auto port = std::to_string(config_.upstream_port);
-    const auto authority = host.find(':') == std::string::npos ? host : "[" + host + "]";
-    outbound.set(http::field::host, authority + ":" + port);
-    outbound.set(http::field::accept_encoding, "identity");
-    outbound.set(http::field::connection, "close");
-    outbound.content_length(outbound.body().size());
-
-    if (!advance_state(State::ConnectingUpstream)) {
-      co_return;
-    }
-    const auto endpoints = co_await resolver_.async_resolve(host, port, use_awaitable);
-    if (closed_) {
-      co_return;
-    }
-    co_await asio::async_connect(upstream_, endpoints, use_awaitable);
-    if (!advance_state(State::SendingUpstreamRequest)) {
-      co_return;
-    }
-    error_code ignored;
-    upstream_.set_option(tcp::no_delay(true), ignored);
-    co_await http::async_write(upstream_, outbound, use_awaitable);
-  }
-  if (!advance_state(State::WaitingUpstreamHeaders)) {
+  }  // Discard the parser and any coalesced pipelined bytes before watching the socket.
+  co_await send_upstream(std::move(outbound));
+  if (closed_ || response_claim_.claimed()) {
     co_return;
   }
+  state_ = State::WaitingUpstreamHeaders;
   co_await read_response();
+}
+
+asio::awaitable<void> Session::send_upstream(Request outbound) {
+  state_ = State::ConnectingUpstream;
+  first_response_deadline_ =
+      PhaseTimer::Clock::now() + milliseconds(config_.first_response_timeout_ms);
+  timer_.arm_until(TimerPhase::FirstResponse, first_response_deadline_,
+                   [self = shared_from_this()] {
+                     if (!self->closed_ && (self->state_ == State::ConnectingUpstream ||
+                                            self->state_ == State::SendingUpstreamRequest ||
+                                            self->state_ == State::WaitingUpstreamHeaders)) {
+                       self->pre_commit_timeout();
+                     }
+                   });
+  error_code ec;
+  downstream_.non_blocking(true, ec);
+  if (ec) {
+    close_once(CloseReason::DownstreamError);
+    co_return;
+  }
+  disconnect_watch_active_ = true;
+  watch_disconnect();
+
+  const auto& host = config_.upstream_host;
+  const auto port = std::to_string(config_.upstream_port);
+  const auto authority = host.find(':') == std::string::npos ? host : "[" + host + "]";
+  outbound.set(http::field::host, authority + ":" + port);
+  outbound.set(http::field::accept_encoding, "identity");
+  outbound.set(http::field::connection, "close");
+  outbound.content_length(outbound.body().size());
+
+  const auto endpoints = co_await resolver_->async_resolve(host, port);
+  if (closed_ || response_claim_.claimed()) {
+    co_return;
+  }
+  co_await asio::async_connect(upstream_, endpoints, use_awaitable);
+  if (closed_ || response_claim_.claimed()) {
+    co_return;
+  }
+  state_ = State::SendingUpstreamRequest;
+  upstream_.set_option(tcp::no_delay(true), ec);
+  co_await http::async_write(upstream_, outbound, use_awaitable);
 }
 
 asio::awaitable<void> Session::read_response() {
   for (unsigned interim = 0; interim <= max_interim_responses; ++interim) {
     ResponseParser parser;
     co_await read_header(upstream_, upstream_buf_, parser, config_.max_upstream_header_bytes);
+    if (closed_ || response_claim_.claimed()) {
+      co_return;
+    }
     const auto& response = parser.get();
     const unsigned status_int = response.result_int();
     if (status_int < 100 || status_int > 599 || status_int == 101) {
@@ -442,6 +668,7 @@ asio::awaitable<void> Session::read_response() {
     if (status_int < 200) {
       continue;
     }
+    timer_.disarm();
     if (response.count(http::field::content_type) > 1) {
       co_return co_await send_json(http::status::bad_gateway);
     }
@@ -462,6 +689,7 @@ asio::awaitable<void> Session::read_response() {
 }
 
 asio::awaitable<void> Session::relay(ResponseParser& parser) {
+  state_ = State::Relaying;
   const auto limit = config_.max_error_body_bytes;
   parser.body_limit(limit);
   if (!parser.is_done() && parser.content_length().value_or(0) > limit) {
@@ -479,13 +707,16 @@ asio::awaitable<void> Session::relay(ResponseParser& parser) {
   }
   std::string chunk(std::min(limit, config_.max_read_chunk_bytes), '\0');
   while (!parser.is_done()) {
-    const auto decoded = co_await read_slice(upstream_, upstream_buf_, parser, chunk);
+    const auto decoded = co_await read_slice(parser, chunk);
+    if (closed_ || response_claim_.claimed()) {
+      co_return;
+    }
     if (decoded.size() > limit - response.body().size()) {
       co_return co_await send_json(http::status::bad_gateway);
     }
     response.body().append(decoded);
   }
-  co_await send_buffered(response, CloseReason::NormalCompletion);
+  co_await send_buffered(std::move(response), CloseReason::NormalCompletion);
 }
 
 asio::awaitable<void> Session::stream(ResponseParser& parser) {
@@ -496,13 +727,18 @@ asio::awaitable<void> Session::stream(ResponseParser& parser) {
   response.set(http::field::connection, "close");
   response.chunked(true);
   http::response_serializer<http::empty_body> serializer(response);
-  if (!advance_state(State::WritingDownstreamHeaders)) {
+  if (closed_ || !response_claim_.try_claim()) {
     co_return;
   }
-  co_await http::async_write_header(downstream_, serializer, use_awaitable);
-  if (!advance_state(State::Streaming)) {
+  state_ = State::WritingDownstreamHeaders;
+  error_code ec;
+  start_write_timer();
+  co_await http::async_write_header(downstream_, serializer,
+                                    asio::redirect_error(use_awaitable, ec));
+  if (!finish_write(ec)) {
     co_return;
   }
+  state_ = State::Streaming;
 
   SseFramer framer(config_.max_sse_event_bytes);
   std::string chunk(config_.max_read_chunk_bytes, '\0');
@@ -510,7 +746,11 @@ asio::awaitable<void> Session::stream(ResponseParser& parser) {
   while (!closed_) {
     if (remaining.empty() && !parser.is_done()) {
       try {
-        remaining = co_await read_slice(upstream_, upstream_buf_, parser, chunk);
+        const auto decoded = co_await read_slice(parser, chunk);
+        if (closed_) {
+          co_return;
+        }
+        remaining = decoded;
       } catch (const system_error&) {
         close_once(CloseReason::UpstreamError);
         co_return;
@@ -526,16 +766,24 @@ asio::awaitable<void> Session::stream(ResponseParser& parser) {
       case SseFramer::Status::NeedMore:
         break;
       case SseFramer::Status::Event:
+        start_write_timer();
         co_await asio::async_write(downstream_, http::make_chunk(asio::buffer(result.event)),
-                                   use_awaitable);
+                                   asio::redirect_error(use_awaitable, ec));
+        if (!finish_write(ec)) {
+          co_return;
+        }
         break;
       case SseFramer::Status::Overflow:
         close_once(CloseReason::EventOverflow);
         co_return;
       case SseFramer::Status::Complete:
       case SseFramer::Status::Incomplete:
-        co_await asio::async_write(downstream_, http::make_chunk_last(), use_awaitable);
-        close_once(CloseReason::NormalCompletion);
+        start_write_timer();
+        co_await asio::async_write(downstream_, http::make_chunk_last(),
+                                   asio::redirect_error(use_awaitable, ec));
+        if (finish_write(ec)) {
+          close_once(CloseReason::NormalCompletion);
+        }
         co_return;
     }
   }

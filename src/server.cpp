@@ -12,7 +12,10 @@ namespace asio = boost::asio;
 using asio::ip::tcp;
 
 Server::Server(asio::io_context& context, Config config)
-    : config_(std::move(config)), acceptor_(context) {
+    : config_(std::move(config)),
+      acceptor_(context),
+      admission_(std::make_shared<AdmissionController>(config_)),
+      stats_(std::make_shared<GatewayStats>()) {
   tcp::resolver resolver(context);
   const auto endpoints = resolver.resolve(config_.listen_host, std::to_string(config_.listen_port));
   const auto endpoint = endpoints.begin()->endpoint();
@@ -27,18 +30,30 @@ void Server::start() {
 }
 
 void Server::accept_next() {
-  acceptor_.async_accept([this](boost::system::error_code ec, tcp::socket socket) {
-    if (!acceptor_.is_open()) {
+  const auto weak = std::weak_ptr(sessions_);
+  acceptor_.async_accept([this, weak](boost::system::error_code ec, tcp::socket socket) {
+    if (weak.expired() || !acceptor_.is_open()) {
       return;
     }
     if (ec) {
       std::cerr << "fluxgate: accept failed: " << ec.message() << '\n';
     } else {
-      auto session = std::make_shared<Session>(std::move(socket), config_);
-      sessions_.insert(session);
+      // A late DNS completion may outlive the open session and its registry.
+      const auto erase = [weak](const std::shared_ptr<Session>& session) {
+        if (const auto sessions = weak.lock()) {
+          sessions->erase(session);
+        }
+      };
+      auto resolver = std::make_shared<AsioEndpointResolver>(socket.get_executor());
+      auto session = std::make_shared<Session>(std::move(socket), config_, admission_, stats_,
+                                               std::move(resolver), erase);
+      sessions_->insert(session);
       asio::co_spawn(acceptor_.get_executor(), session->run(),
-                     [this, session](std::exception_ptr error) {
-                       sessions_.erase(session);
+                     [erase, session](std::exception_ptr error) {
+                       // run() can also finish before the independent timeout writer.
+                       if (session->closed() || error) {
+                         erase(session);
+                       }
                        if (error) {
                          std::cerr << "fluxgate: unexpected session failure\n";
                        }
@@ -51,8 +66,10 @@ void Server::accept_next() {
 void Server::stop() noexcept {
   boost::system::error_code ignored;
   acceptor_.close(ignored);
-  for (const auto& session : sessions_) {
-    session->stop();
+  while (!sessions_->empty()) {
+    // close_once() also unregisters synchronously. Keep no iterator across stop().
+    auto session = sessions_->extract(sessions_->begin());
+    session.value()->stop();
   }
 }
 

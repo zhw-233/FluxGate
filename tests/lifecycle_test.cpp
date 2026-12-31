@@ -10,15 +10,18 @@
 #include <boost/asio/local/stream_protocol.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/write.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http.hpp>
 #include <chrono>
 #include <exception>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <string_view>
 #include <utility>
 
 #include "fluxgate/admission.hpp"
+#include "fluxgate/session.hpp"
 #include "fluxgate/stats.hpp"
 
 namespace fluxgate {
@@ -172,6 +175,145 @@ class DelayedResolver final : public EndpointResolver {
   bool started = false;
   bool cancelled = false;
 };
+
+class SessionTest : public testing::Test {
+ protected:
+  using tcp = asio::ip::tcp;
+  asio::io_context io{1};
+  tcp::socket client{io};
+  Config config;
+  std::shared_ptr<AdmissionController> admission;
+  std::shared_ptr<GatewayStats> stats = std::make_shared<GatewayStats>();
+  std::weak_ptr<Session> lifetime;
+  int closed = 0;
+  bool finished = false;
+
+  void start(std::string_view input, std::shared_ptr<EndpointResolver> resolver = {},
+             asio::io_context* resume = nullptr) {
+    tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
+    client.connect(listener.local_endpoint());
+    auto socket = listener.accept();
+    if (!input.empty()) {
+      asio::write(client, asio::buffer(input));
+    }
+    admission = std::make_shared<AdmissionController>(config);
+    auto session =
+        std::make_shared<Session>(std::move(socket), config, admission, stats, std::move(resolver),
+                                  [this](const auto&) { ++closed; });
+    lifetime = session;
+    asio::co_spawn(resume ? *resume : io, session->run(),
+                   [this, session](std::exception_ptr error) {
+                     EXPECT_FALSE(error);
+                     finished = true;
+                   });
+  }
+
+  void check_response(http::status status, std::string_view error_type) {
+    ASSERT_EQ(closed, 1);
+    boost::beast::flat_buffer buffer;
+    http::response_parser<http::string_body> parser;
+    parser.skip(error_type.empty());  // HEAD
+    http::read(client, buffer, parser);
+    const auto& response = parser.get();
+    EXPECT_EQ(response.result(), status);
+    EXPECT_EQ(response[http::field::connection], "close");
+    EXPECT_EQ(response[http::field::content_type], "application/json");
+    if (!error_type.empty()) {
+      const auto body = nlohmann::json::parse(response.body());
+      EXPECT_EQ(body.at("error").at("type"), error_type);
+    }
+    EXPECT_EQ(buffer.size(), 0U);
+    char byte = 0;
+    boost::system::error_code ec;
+    EXPECT_EQ(client.read_some(asio::buffer(&byte, 1), ec), 0U);
+    EXPECT_EQ(ec, asio::error::eof);
+  }
+};
+
+TEST_F(SessionTest, GatewayTimeoutClosesBeforeDelayedResolverCompletes) {
+  auto delayed = std::make_shared<DelayedResolver>();
+  config.first_response_timeout_ms = 5;
+  start("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        delayed);
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (!delayed->started && io.run_one_until(deadline)) {
+  }
+  ASSERT_TRUE(delayed->started);
+  EXPECT_EQ(admission->in_flight(), 1U);
+  EXPECT_EQ(stats->to_json(*admission).at("active_connections"), 1);
+  while (!delayed->cancelled && io.run_one_until(deadline)) {
+  }
+  EXPECT_TRUE(delayed->cancelled);
+  EXPECT_EQ(admission->in_flight(), 0U);
+  while (closed == 0 && io.run_one_until(deadline)) {
+  }
+  check_response(http::status::gateway_timeout, "gateway_error");
+  const auto snapshot = stats->to_json(*admission);
+  EXPECT_EQ(snapshot.at("active_connections"), 0);
+  EXPECT_EQ(snapshot.at("admitted_total"), 1);
+  EXPECT_EQ(snapshot.at("close_reasons").at("upstream_timeout"), 1);
+  EXPECT_FALSE(finished);
+  EXPECT_FALSE(lifetime.expired());
+
+  delayed->lookup.run();
+  io.run_for(2s);
+  EXPECT_TRUE(finished);
+  EXPECT_TRUE(lifetime.expired());
+  EXPECT_EQ(closed, 1);
+  EXPECT_EQ(stats->to_json(*admission), snapshot);
+}
+
+TEST_F(SessionTest, PartialHeadTimeoutSuppressesBody) {
+  config.request_read_timeout_ms = 10;
+  start("HEAD /stats HTTP/1.1\r\nHost:");
+  io.run_for(2s);
+  check_response(http::status::request_timeout, {});
+  EXPECT_EQ(admission->peak_in_flight(), 0U);
+  EXPECT_EQ(stats->to_json(*admission).at("close_reasons").at("request_read_timeout"), 1);
+}
+
+TEST_F(SessionTest, SilentTimeoutSendsJsonWithoutAdmission) {
+  config.request_read_timeout_ms = 10;
+  start({});
+  io.run_for(2s);
+  check_response(http::status::request_timeout, "invalid_request_error");
+  EXPECT_EQ(admission->peak_in_flight(), 0U);
+  EXPECT_EQ(stats->to_json(*admission).at("close_reasons").at("request_read_timeout"), 1);
+}
+
+TEST_F(SessionTest, QueuedPostCannotAdmitWhileTimeoutOwnsResponse) {
+  // Drive both contexts on one thread. Hold the read continuation until the
+  // timeout has claimed the socket but before dispatching its write completion.
+  asio::io_context resume{1};
+  config.request_read_timeout_ms = 20;
+  start({}, {}, &resume);
+  ASSERT_EQ(resume.run_one_for(2s), 1U);
+  constexpr std::string_view post =
+      "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+  asio::write(client, asio::buffer(post));
+  ASSERT_EQ(io.run_one_for(2s), 1U);  // Queue the successful read on resume.
+  ASSERT_EQ(io.run_one_for(2s), 1U);  // RequestRead expires.
+  ASSERT_EQ(closed, 0);
+  ASSERT_FALSE(finished);
+  resume.run_for(2s);
+  EXPECT_TRUE(finished);
+  EXPECT_EQ(closed, 0);
+  EXPECT_EQ(admission->peak_in_flight(), 0U);
+  io.run_for(2s);
+  check_response(http::status::request_timeout, "invalid_request_error");
+  EXPECT_EQ(stats->to_json(*admission).at("close_reasons").at("request_read_timeout"), 1);
+}
+
+TEST_F(SessionTest, InvalidCredentialsPrecedeBodyLimitAndBodyRead) {
+  config.max_request_body_bytes = 1;
+  start(
+      "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+      "Authorization: Bearer\r\nContent-Length: 2\r\n\r\n");
+  io.run_for(2s);
+  check_response(http::status::bad_request, "invalid_request_error");
+  EXPECT_EQ(admission->peak_in_flight(), 0U);
+  EXPECT_EQ(stats->to_json(*admission).at("close_reasons").at("request_rejected"), 1);
+}
 
 TEST(LifecycleTest, TimeoutDelivers504AndReleasesSlotBeforeDelayedLookupReturns) {
   asio::io_context context{1};
