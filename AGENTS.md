@@ -25,7 +25,13 @@ Unless the user explicitly updates `docs/DESIGN.md`, **never** add:
 2. **Independent tests first**: Write failing counterexamples and independent tests (Python Mock upstream / differential oracle) before or alongside implementation. Never share core parsing or matching logic between C++ implementation and Python reference tests.
 3. **Evidence over adjectives**: Never claim performance, boundedness, or safety without reproducible commands, hard limits, and stated scope boundaries.
 
-## 4. Build, Code Quality & Verification Gates
+## 4. Bug-Fix Protocol (Reproduce -> Root Cause -> Regression Test)
+
+- **Red-green regression first**: Reproduce every bug with a minimal failing test before fixing (never mask timing/protocol bugs with arbitrary `sleep`, loosened assertions, or swallowed errors), then verify both the new regression test and `./scripts/check.sh` pass.
+- **Two-strike escalation**: If two fix attempts fail to resolve a bug, stop patching and hand only the raw symptoms, logs, and minimal reproducer (not unverified hypotheses) to the opposite provider for independent root-cause analysis.
+- **Fresh re-review on high-risk fixes**: For bugs touching state machine, lifetime/memory safety, or HTTP/SSE framing, run a fresh cross-provider review on the fix diff and reproducer.
+
+## 5. Build, Code Quality & Verification Gates
 
 - Standard: C++20, single-threaded `asio::io_context` baseline first.
 - Warnings: Zero warnings under `-Wall -Wextra -Wpedantic -Wconversion -Werror` on project targets.
@@ -36,7 +42,7 @@ Unless the user explicitly updates `docs/DESIGN.md`, **never** add:
   ```
 - Inspect actual `git status` and `git diff` plus real test output; never report unverified claims.
 
-## 5. Git & Multi-Agent (T3 Code) Workflow Rules
+## 6. Git & Multi-Agent (T3 Code) Workflow Rules
 
 - **Short-lived feature branches**: Keep `main` always buildable and green. Aside from initial baseline or trivial doc syncs, develop features and fixes on short-lived branches cut from `main` (e.g., `feat/w1-mock-and-e2e`, `fix/...`); never write feature code directly on `main`.
 - **Merge gate & cleanup**: Before merging back into `main`, `./scripts/check.sh` must pass and (for milestones or high-risk changes) blocking findings from a cross-provider independent review must be resolved; never `git push` or merge into `main` without explicit user approval, and delete merged branches promptly.
