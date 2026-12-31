@@ -533,6 +533,19 @@ class StreamingProxyTests(WireCase):
                     self.assertEqual(status, 405 if allow else 404)
                     self.assertEqual(headers.get("allow"), allow)
                     await asyncio.wait_for(require_eof(reader), 2)
+        # RFC 9112 §6.3: HEAD must receive zero body bytes on 431 and 400 too.
+        prefix = f"HEAD {CHAT} HTTP/1.1\r\nHost: localhost\r\nX-Pad: ".encode()
+        oversized_head = prefix + b"a" * (16385 - len(prefix) - 4) + b"\r\n\r\n"
+        self.assertEqual(len(oversized_head), 16385)
+        bad_cl_head = (f"HEAD {CHAT} HTTP/1.1\r\nHost: localhost\r\n"
+                       f"Content-Length: invalid\r\n\r\n").encode()
+        for name, raw, expected in (("oversized_431", oversized_head, 431),
+                                    ("malformed_400", bad_cl_head, 400)):
+            with self.subTest(case=name):
+                async with connection(self.port, raw) as reader:
+                    status, _ = await asyncio.wait_for(read_head(reader), 2)
+                    self.assertEqual(status, expected)
+                    await asyncio.wait_for(require_eof(reader), 2)
         self.assertFalse(self.mock.requests)
 
     async def test_http11_host(self):
@@ -669,15 +682,21 @@ class StreamingProxyTests(WireCase):
 
     async def test_bodyless_upstream_response(self):
         await self.start_raw_proxy()
-        for code, length in ((204, None), (304, None), (304, "123456")):
-            with self.subTest(code=code, length=length):
-                wire = f"HTTP/1.1 {code} Empty\r\n".encode()
+        cases = (
+            (204, None, "", None),
+            (304, None, "", None),
+            (304, "123456", "", "123456"),
+            (304, "123456", "Connection: close, Content-Length\r\n", None),
+        )
+        for code, length, extra, expected_length in cases:
+            with self.subTest(code=code, length=length, extra=extra):
+                wire = f"HTTP/1.1 {code} Empty\r\n{extra}".encode()
                 if length:
                     wire += f"Content-Length: {length}\r\n".encode()
                 async with self.raw_chat(wire + b"\r\n") as (reader, _):
                     status, headers = await asyncio.wait_for(read_head(reader), 2)
                     self.assertEqual(status, code)
-                    self.assertEqual(headers.get("content-length"), length)
+                    self.assertEqual(headers.get("content-length"), expected_length)
                     self.assertNotIn("transfer-encoding", headers)
                     await asyncio.wait_for(require_eof(reader), 2)
 

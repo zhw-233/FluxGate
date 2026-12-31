@@ -358,7 +358,17 @@ asio::awaitable<void> Session::handle_request() {
   {
     beast::flat_buffer buffer(config_.max_request_header_bytes + http_read_size);
     http::request_parser<http::string_body> parser;
-    co_await read_header(downstream_, buffer, parser, config_.max_request_header_bytes);
+    try {
+      co_await read_header(downstream_, buffer, parser, config_.max_request_header_bytes);
+    } catch (...) {
+      // RFC 9112 §6.3: recognizable HEAD requests must not receive a body even on 400/431.
+      const std::string_view prefix(static_cast<const char*>(buffer.data().data()),
+                                    std::min<std::size_t>(buffer.size(), 5));
+      if (prefix == "HEAD ") {
+        head_request_ = true;
+      }
+      throw;
+    }
     auto& request = parser.get();
     head_request_ = request.method() == http::verb::head;
     if (request.version() == 11 &&
@@ -463,7 +473,8 @@ asio::awaitable<void> Session::relay(ResponseParser& parser) {
   response.result(parser.get().result_int());
   copy_fields(parser.get(), response,
               {http::field::content_type, http::field::retry_after, http::field::www_authenticate});
-  if (response.result() == http::status::not_modified) {
+  if (response.result() == http::status::not_modified &&
+      !connection_field(parser.get(), http::field::content_length)) {
     response.content_length(parser.content_length());
   }
   std::string chunk(std::min(limit, config_.max_read_chunk_bytes), '\0');
@@ -501,6 +512,9 @@ asio::awaitable<void> Session::stream(ResponseParser& parser) {
       try {
         remaining = co_await read_slice(upstream_, upstream_buf_, parser, chunk);
       } catch (const system_error&) {
+        close_once(CloseReason::UpstreamError);
+        co_return;
+      } catch (const std::length_error&) {
         close_once(CloseReason::UpstreamError);
         co_return;
       }

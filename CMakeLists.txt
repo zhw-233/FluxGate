@@ -126,6 +126,14 @@ if(BUILD_TESTING)
   set_tests_properties(mock_upstream_self_test PROPERTIES TIMEOUT 60)
 
   add_test(
+    NAME e2e_wire_helpers
+    COMMAND
+      Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/test_streaming_proxy.py"
+      --self-test-helpers
+  )
+  set_tests_properties(e2e_wire_helpers PROPERTIES TIMEOUT 60)
+
+  add_test(
     NAME e2e_streaming_proxy
     COMMAND
       Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/test_streaming_proxy.py"
