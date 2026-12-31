@@ -57,7 +57,12 @@ if(FLUXGATE_ENABLE_SANITIZERS)
   endif()
 endif()
 
-add_library(fluxgate_core STATIC src/version.cpp)
+add_library(
+  fluxgate_core STATIC
+  src/header_budget.cpp
+  src/sse_framer.cpp
+  src/version.cpp
+)
 target_include_directories(
   fluxgate_core
   PUBLIC
@@ -88,7 +93,12 @@ if(BUILD_TESTING)
   include(GoogleTest)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-  add_executable(fluxgate_tests tests/smoke_test.cpp)
+  add_executable(
+    fluxgate_tests
+    tests/header_budget_test.cpp
+    tests/smoke_test.cpp
+    tests/sse_framer_test.cpp
+  )
   target_link_libraries(
     fluxgate_tests
     PRIVATE
