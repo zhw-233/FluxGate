@@ -1536,6 +1536,371 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    async def _get_stats(self) -> dict[str, object]:
+        raw = await raw_request(self.host, self.port, "GET", "/_control/stats")
+        status, _, _, body = split_http_response(raw)
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    async def _wait_stats(self, predicate, *, timeout_s: float = 2.0) -> dict[str, object]:
+        deadline = time.monotonic() + timeout_s
+        last: dict[str, object] = {}
+        while time.monotonic() < deadline:
+            last = await self._get_stats()
+            if predicate(last):
+                return last
+            await asyncio.sleep(0.01)
+        self.fail(f"stats predicate not satisfied within {timeout_s}s; last={last!r}")
+
+    async def test_stats_excludes_control_and_healthz(self) -> None:
+        stats0 = await self._get_stats()
+        self.assertEqual(stats0["active_connections"], 0)
+        self.assertEqual(stats0["total_connections"], 0)
+        self.assertEqual(stats0["entered_streams"], 0)
+        self.assertEqual(stats0["completed_streams"], 0)
+        self.assertEqual(stats0["aborted_streams"], 0)
+        self.assertEqual(stats0["burst_events_written"], 0)
+        self.assertEqual(stats0["scenarios"], {})
+
+        raw = await raw_request(self.host, self.port, "GET", "/healthz")
+        self.assertEqual(split_http_response(raw)[0], 200)
+        raw_req = await raw_request(self.host, self.port, "GET", "/_control/requests")
+        self.assertEqual(split_http_response(raw_req)[0], 200)
+
+        stats1 = await self._get_stats()
+        self.assertEqual(stats1["active_connections"], 0)
+        self.assertEqual(stats1["total_connections"], 0)
+
+        chat_raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"model": "mock-basic"}).encode("utf-8"),
+        )
+        self.assertEqual(split_http_response(chat_raw)[0], 200)
+        stats2 = await self._wait_stats(lambda s: s["active_connections"] == 0 and s["completed_streams"] == 1)
+        self.assertEqual(stats2["total_connections"], 1)
+        self.assertEqual(stats2["entered_streams"], 1)
+        self.assertEqual(stats2["aborted_streams"], 0)
+        self.assertEqual(stats2["scenarios"], {"basic": 1})
+
+    async def test_delay_headers_complete_and_early_disconnect(self) -> None:
+        raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {"model": "mock-delay-headers", "mock": {"delay_ms": 40}}
+            ).encode("utf-8"),
+        )
+        status, _, _, body = split_http_response(raw)
+        self.assertEqual(status, 200)
+        decoded, complete = decode_chunked_body(body)
+        self.assertTrue(complete)
+        self.assertIn(b"delayed-headers-ok", decoded)
+        self.assertIn(b"data: [DONE]\n\n", decoded)
+
+        # Early disconnect during delay_headers
+        r, w = await asyncio.open_connection(self.host, self.port)
+        try:
+            payload = json.dumps(
+                {"model": "mock-delay-headers", "mock": {"delay_ms": 5000}}
+            ).encode("utf-8")
+            w.write(
+                (
+                    f"POST /v1/chat/completions HTTP/1.1\r\n"
+                    f"Host: {self.host}:{self.port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + payload
+            )
+            await w.drain()
+            await self._wait_stats(lambda s: s["entered_streams"] == 2 and s["active_connections"] == 1)
+            t0 = time.monotonic()
+            w.close()
+            await w.wait_closed()
+            stats = await self._wait_stats(
+                lambda s: s["active_connections"] == 0 and s["aborted_streams"] == 1,
+                timeout_s=1.0,
+            )
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertIsNotNone(stats["last_abort_monotonic"])
+            self.assertEqual(stats["completed_streams"], 1)
+            self.assertEqual(stats["scenarios"], {"delay_headers": 2})
+        finally:
+            if not w.is_closing():
+                w.close()
+            del r
+
+    async def test_role_then_stall_complete_and_early_disconnect(self) -> None:
+        raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {"model": "mock-role-then-stall", "mock": {"stall_ms": 40, "content": "resumed"}}
+            ).encode("utf-8"),
+        )
+        status, _, _, body = split_http_response(raw)
+        self.assertEqual(status, 200)
+        chunks, complete = decode_chunked_chunks(body)
+        self.assertTrue(complete)
+        self.assertEqual(len(chunks), 3)
+        role_evt = json.loads(chunks[0][6:-2].decode("utf-8"))
+        self.assertEqual(role_evt["choices"][0]["delta"], {"role": "assistant"})
+        content_evt = json.loads(chunks[1][6:-2].decode("utf-8"))
+        self.assertEqual(content_evt["choices"][0]["delta"], {"content": "resumed"})
+        self.assertEqual(chunks[2], b"data: [DONE]\n\n")
+
+        # Early disconnect right after receiving role event
+        r, w = await asyncio.open_connection(self.host, self.port)
+        client = _IncrementalChunkClient(r, w)
+        try:
+            payload = json.dumps(
+                {"model": "mock-role-then-stall", "mock": {"stall_ms": 5000}}
+            ).encode("utf-8")
+            w.write(
+                (
+                    f"POST /v1/chat/completions HTTP/1.1\r\n"
+                    f"Host: {self.host}:{self.port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + payload
+            )
+            await w.drain()
+            head = await client.read_until(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 200 OK\r\n"))
+            first_chunk = await client.read_one_http_chunk()
+            self.assertEqual(
+                json.loads(first_chunk[6:-2].decode("utf-8"))["choices"][0]["delta"],
+                {"role": "assistant"},
+            )
+            await self._wait_stats(lambda s: s["entered_streams"] == 2)
+            t0 = time.monotonic()
+            await client.close()
+            stats = await self._wait_stats(
+                lambda s: s["active_connections"] == 0 and s["aborted_streams"] == 1,
+                timeout_s=1.0,
+            )
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(stats["completed_streams"], 1)
+        finally:
+            await client.close()
+
+    async def test_slow_error_body_complete_and_early_disconnect(self) -> None:
+        raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "model": "mock-slow-error-body",
+                    "mock": {"status": 503, "stall_ms": 40, "total_bytes": 100, "initial_bytes": 10},
+                }
+            ).encode("utf-8"),
+        )
+        status, headers, _, body = split_http_response(raw)
+        self.assertEqual(status, 503)
+        self.assertEqual(headers["content-length"], "100")
+        self.assertEqual(len(body), 100)
+        self.assertIsInstance(json.loads(body.decode("utf-8")), dict)
+
+        r, w = await asyncio.open_connection(self.host, self.port)
+        client = _IncrementalChunkClient(r, w)
+        try:
+            payload = json.dumps(
+                {"model": "mock-slow-error-body", "mock": {"stall_ms": 5000}}
+            ).encode("utf-8")
+            w.write(
+                (
+                    f"POST /v1/chat/completions HTTP/1.1\r\n"
+                    f"Host: {self.host}:{self.port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + payload
+            )
+            await w.drain()
+            head = await client.read_until(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 500 "))
+            await self._wait_stats(lambda s: s["entered_streams"] == 2)
+            await client.close()
+            stats = await self._wait_stats(
+                lambda s: s["active_connections"] == 0 and s["aborted_streams"] == 1,
+                timeout_s=1.0,
+            )
+            self.assertEqual(stats["completed_streams"], 1)
+        finally:
+            await client.close()
+
+    async def test_delayed_103_complete_and_early_disconnect(self) -> None:
+        raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {"model": "mock-delayed-103", "mock": {"interim_count": 2, "interim_delay_ms": 20}}
+            ).encode("utf-8"),
+        )
+        self.assertEqual(raw.count(b"HTTP/1.1 103 Early Hints\r\n"), 2)
+        self.assertIn(b"HTTP/1.1 200 OK\r\n", raw)
+
+        r, w = await asyncio.open_connection(self.host, self.port)
+        try:
+            payload = json.dumps(
+                {"model": "mock-delayed-103", "mock": {"interim_count": 3, "interim_delay_ms": 2000}}
+            ).encode("utf-8")
+            w.write(
+                (
+                    f"POST /v1/chat/completions HTTP/1.1\r\n"
+                    f"Host: {self.host}:{self.port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + payload
+            )
+            await w.drain()
+            await self._wait_stats(lambda s: s["entered_streams"] == 2)
+            w.close()
+            await w.wait_closed()
+            stats = await self._wait_stats(
+                lambda s: s["active_connections"] == 0 and s["aborted_streams"] == 1,
+                timeout_s=1.0,
+            )
+            self.assertEqual(stats["completed_streams"], 1)
+        finally:
+            if not w.is_closing():
+                w.close()
+            del r
+
+    async def test_burst_stream_complete_and_backpressure_abort(self) -> None:
+        raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {"model": "mock-burst-stream", "mock": {"event_count": 16, "event_bytes": 512}}
+            ).encode("utf-8"),
+        )
+        status, _, _, body = split_http_response(raw)
+        self.assertEqual(status, 200)
+        chunks, complete = decode_chunked_chunks(body)
+        self.assertTrue(complete)
+        self.assertEqual(len(chunks), 17)
+        for seq in range(16):
+            self.assertEqual(len(chunks[seq]), 512)
+            obj = json.loads(chunks[seq][6:-2].decode("utf-8"))
+            self.assertTrue(obj["choices"][0]["delta"]["content"].startswith(f"seq={seq:06d}:"))
+        self.assertEqual(chunks[16], b"data: [DONE]\n\n")
+        stats = await self._wait_stats(lambda s: s["active_connections"] == 0 and s["completed_streams"] == 1)
+        self.assertEqual(stats["burst_events_written"], 16)
+
+        # Backpressure stall with small SO_RCVBUF then abort
+        raw_reset = await raw_request(self.host, self.port, "POST", "/_control/reset")
+        self.assertEqual(split_http_response(raw_reset)[0], 200)
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            sock.settimeout(2.0)
+
+            def open_and_read_prefix() -> bytes:
+                sock.connect((self.host, self.port))
+                req_body = json.dumps(
+                    {"model": "mock-burst-stream", "mock": {"event_count": 4096, "event_bytes": 4096}}
+                ).encode("utf-8")
+                sock.sendall(
+                    (
+                        f"POST /v1/chat/completions HTTP/1.1\r\n"
+                        f"Host: {self.host}:{self.port}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(req_body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    + req_body
+                )
+                return sock.recv(64)
+
+            prefix = await asyncio.wait_for(asyncio.to_thread(open_and_read_prefix), timeout=3.0)
+            self.assertTrue(prefix.startswith(b"HTTP/1.1 200 OK"))
+
+            # Wait until writes stall strictly below 4096.
+            await asyncio.sleep(0.15)
+            s1 = await self._get_stats()
+            await asyncio.sleep(0.25)
+            s2 = await self._get_stats()
+            self.assertEqual(s1["burst_events_written"], s2["burst_events_written"])
+            self.assertLess(s2["burst_events_written"], 4096)
+
+            sock.close()
+            final_stats = await self._wait_stats(
+                lambda s: s["active_connections"] == 0 and s["aborted_streams"] == 1,
+                timeout_s=2.0,
+            )
+            self.assertEqual(final_stats["completed_streams"], 0)
+            self.assertLess(final_stats["burst_events_written"], 4096)
+        finally:
+            sock.close()
+
+    async def test_control_reset_aborts_active_stream_without_polluting_new_generation(self) -> None:
+        r, w = await asyncio.open_connection(self.host, self.port)
+        try:
+            payload = json.dumps(
+                {"model": "mock-delay-headers", "mock": {"delay_ms": 5000}}
+            ).encode("utf-8")
+            w.write(
+                (
+                    f"POST /v1/chat/completions HTTP/1.1\r\n"
+                    f"Host: {self.host}:{self.port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + payload
+            )
+            await w.drain()
+            before = await self._wait_stats(lambda s: s["active_connections"] == 1)
+
+            reset_raw = await raw_request(self.host, self.port, "POST", "/_control/reset")
+            reset_status, _, _, reset_body = split_http_response(reset_raw)
+            self.assertEqual(reset_status, 200)
+            reset_json = json.loads(reset_body)
+            self.assertGreater(reset_json["generation"], before["generation"])
+
+            after = await self._get_stats()
+            self.assertEqual(after["generation"], reset_json["generation"])
+            self.assertEqual(after["active_connections"], 0)
+            self.assertEqual(after["total_connections"], 0)
+            self.assertEqual(after["entered_streams"], 0)
+            self.assertEqual(after["completed_streams"], 0)
+            self.assertEqual(after["aborted_streams"], 0)
+            self.assertEqual(after["scenarios"], {})
+        finally:
+            w.close()
+            try:
+                await asyncio.wait_for(w.wait_closed(), timeout=0.5)
+            except (asyncio.TimeoutError, OSError):
+                pass
+            del r
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,7 @@ import re
 import signal
 import socket
 import sys
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -863,6 +864,109 @@ async def write_slices(
                 await asyncio.sleep(0)
 
 
+async def _wait_for_eof(reader: asyncio.StreamReader) -> None:
+    """Resolve only when the peer closes the connection (EOF) or errors."""
+    while not reader.at_eof():
+        try:
+            data = await reader.read(1)
+        except (OSError, EOFError, ConnectionError):
+            return
+        if not data:
+            return
+
+
+async def wait_delay_or_disconnect(
+        reader: asyncio.StreamReader,
+        delay_s: float,
+) -> str:
+    """Wait up to delay_s while detecting peer EOF/disconnect immediately.
+
+    Returns "elapsed" if delay_s passed while connected, or "disconnected" on peer EOF/error.
+    Guarantees cleanup/cancellation of any background read task in `finally:`.
+    """
+    if reader.at_eof():
+        return "disconnected"
+    if delay_s <= 0:
+        await asyncio.sleep(0)
+        return "disconnected" if reader.at_eof() else "elapsed"
+
+    eof_task = asyncio.create_task(_wait_for_eof(reader))
+    try:
+        done, pending = await asyncio.wait(
+            {eof_task},
+            timeout=delay_s,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        if done or reader.at_eof():
+            return "disconnected"
+        return "elapsed"
+    finally:
+        if not eof_task.done():
+            eof_task.cancel()
+            await asyncio.gather(eof_task, return_exceptions=True)
+
+
+class _DataStreamTracker:
+    """Tracks one data-plane `/v1/chat/completions` connection with exact-once outcome."""
+
+    def __init__(
+            self,
+            server: MockUpstreamServer,
+            stream_id: int,
+            generation: int,
+    ) -> None:
+        self._server = server
+        self._stream_id = stream_id
+        self._generation = generation
+        self._entered = False
+        self._outcome: str | None = None
+        self._closed = False
+
+    def record_scenario(self, scenario: str) -> None:
+        if self._generation == self._server._stats_generation:
+            self._server._scenario_counts[scenario] = (
+                self._server._scenario_counts.get(scenario, 0) + 1
+            )
+
+    def mark_entered(self) -> None:
+        if self._entered:
+            return
+        self._entered = True
+        if self._generation == self._server._stats_generation:
+            self._server._entered_streams += 1
+
+    def mark_completed(self) -> None:
+        if self._outcome is not None:
+            return
+        self._outcome = "completed"
+        if self._generation == self._server._stats_generation:
+            self._server._completed_streams += 1
+
+    def mark_aborted(self) -> None:
+        if self._outcome is not None:
+            return
+        self._outcome = "aborted"
+        if self._generation == self._server._stats_generation:
+            self._server._aborted_streams += 1
+            self._server._last_abort_monotonic = time.monotonic()
+
+    def record_burst_event(self) -> None:
+        if self._generation == self._server._stats_generation:
+            self._server._burst_events_written += 1
+
+    def finish(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._outcome is None:
+            self.mark_aborted()
+        self._server._active_data_streams.pop(self._stream_id, None)
+
+
 KNOWN_SCENARIOS = {
     "basic",
     "openai",
@@ -874,11 +978,16 @@ KNOWN_SCENARIOS = {
     "oversized_header",
     "upstream_error",
     "informational_103",
+    "delayed_103",
     "bad_encoding",
     "bad_content_type",
     "midstream_abort",
     "close_delimited",
     "trailing_incomplete",
+    "delay_headers",
+    "role_then_stall",
+    "slow_error_body",
+    "burst_stream",
 }
 
 MODEL_SCENARIO_ALIASES = {
@@ -889,11 +998,16 @@ MODEL_SCENARIO_ALIASES = {
     "upstream-error": "upstream_error",
     "informational-103": "informational_103",
     "103": "informational_103",
+    "delayed-103": "delayed_103",
     "bad-encoding": "bad_encoding",
     "bad-content-type": "bad_content_type",
     "midstream-abort": "midstream_abort",
     "close-delimited": "close_delimited",
     "trailing-incomplete": "trailing_incomplete",
+    "delay-headers": "delay_headers",
+    "role-then-stall": "role_then_stall",
+    "slow-error-body": "slow_error_body",
+    "burst-stream": "burst_stream",
 }
 
 
@@ -913,6 +1027,17 @@ class MockUpstreamServer:
         self._next_lockstep_generation: int = 0
         self._next_scenarios: deque[dict[str, Any]] = deque()
         self.requests: deque[HttpRequest] = deque(maxlen=MAX_RECORDED_REQUESTS)
+        # Data-plane-only (/v1/chat/completions) diagnostics state.
+        self._stats_generation: int = 1
+        self._next_stream_id: int = 0
+        self._active_data_streams: dict[int, tuple[asyncio.Task[None] | None, ResponseChannel]] = {}
+        self._total_connections: int = 0
+        self._entered_streams: int = 0
+        self._completed_streams: int = 0
+        self._aborted_streams: int = 0
+        self._burst_events_written: int = 0
+        self._last_abort_monotonic: float | None = None
+        self._scenario_counts: dict[str, int] = {}
 
     @property
     def host(self) -> str:
@@ -1010,6 +1135,59 @@ class MockUpstreamServer:
                     owner_tasks.append(gate.owner_task)
         if owner_tasks:
             await asyncio.gather(*owner_tasks, return_exceptions=True)
+
+    def get_stats(self) -> dict[str, Any]:
+        """Return data-plane-only (/v1/chat/completions) live stats."""
+        return {
+            "generation": self._stats_generation,
+            "active_connections": len(self._active_data_streams),
+            "total_connections": self._total_connections,
+            "entered_streams": self._entered_streams,
+            "completed_streams": self._completed_streams,
+            "aborted_streams": self._aborted_streams,
+            "burst_events_written": self._burst_events_written,
+            "last_abort_monotonic": self._last_abort_monotonic,
+            "scenarios": dict(self._scenario_counts),
+        }
+
+    async def reset_all(self) -> None:
+        """Reset stats, requests, queued overrides, and abort active data-plane streams."""
+        self._stats_generation += 1
+        self.requests.clear()
+        self._next_scenarios.clear()
+        self._total_connections = 0
+        self._entered_streams = 0
+        self._completed_streams = 0
+        self._aborted_streams = 0
+        self._burst_events_written = 0
+        self._last_abort_monotonic = None
+        self._scenario_counts.clear()
+
+        await self.reset_lockstep(None)
+
+        current_task = asyncio.current_task()
+        prior_entries = list(self._active_data_streams.values())
+        self._active_data_streams.clear()
+        tasks_to_await: list[asyncio.Task[None]] = []
+        for owner_task, owner_channel in prior_entries:
+            owner_channel.abort()
+            if (
+                    owner_task is not None
+                    and owner_task is not current_task
+                    and not owner_task.done()
+            ):
+                owner_task.cancel()
+                tasks_to_await.append(owner_task)
+        if tasks_to_await:
+            await asyncio.gather(*tasks_to_await, return_exceptions=True)
+
+    def _begin_data_stream(self, channel: ResponseChannel) -> _DataStreamTracker:
+        self._next_stream_id += 1
+        stream_id = self._next_stream_id
+        generation = self._stats_generation
+        self._active_data_streams[stream_id] = (asyncio.current_task(), channel)
+        self._total_connections += 1
+        return _DataStreamTracker(self, stream_id, generation)
 
     def get_lockstep_status(self, gate_id: str) -> dict[str, Any]:
         gate = self._lockstep_gates.get(gate_id)
@@ -1148,7 +1326,11 @@ class MockUpstreamServer:
                 )
                 return
             self.requests.append(req)
-            await self._handle_chat_completions(req, reader, channel)
+            tracker = self._begin_data_stream(channel)
+            try:
+                await self._handle_chat_completions(req, reader, channel, tracker)
+            finally:
+                tracker.finish()
             return
 
         await write_json_response(
@@ -1257,11 +1439,17 @@ class MockUpstreamServer:
             )
             return
 
+        if req.path == "/_control/stats" and req.method == "GET":
+            await write_json_response(channel, 200, self.get_stats())
+            return
+
         if req.path == "/_control/reset" and req.method == "POST":
-            self.requests.clear()
-            self._next_scenarios.clear()
-            await self.reset_lockstep(None)
-            await write_json_response(channel, 200, {"status": "reset"})
+            await self.reset_all()
+            await write_json_response(
+                channel,
+                200,
+                {"status": "reset", "generation": self._stats_generation},
+            )
             return
 
         await write_json_response(
@@ -1326,38 +1514,77 @@ class MockUpstreamServer:
             req: HttpRequest,
             reader: asyncio.StreamReader,
             channel: ResponseChannel,
+            tracker: _DataStreamTracker,
     ) -> None:
         scenario, model, inferred_status, params = self._resolve_request_context(req)
+        tracker.record_scenario(scenario)
 
         if scenario in {"basic", "openai"}:
             content_type = params.get_str("x-mock-content-type", "content_type")
+            tracker.mark_entered()
             await self._scenario_basic(channel, model, content_type)
+            tracker.mark_completed()
         elif scenario == "lockstep":
-            await self._scenario_lockstep(reader, channel, model, params)
+            await self._scenario_lockstep(reader, channel, model, params, tracker)
         elif scenario == "fragmented":
+            tracker.mark_entered()
             await self._scenario_fragmented(channel, model, params)
+            tracker.mark_completed()
         elif scenario == "large_stream":
+            tracker.mark_entered()
             await self._scenario_large_stream(channel, model, params)
+            tracker.mark_completed()
         elif scenario == "multiline_data":
+            tracker.mark_entered()
             await self._scenario_multiline_data(channel, model)
+            tracker.mark_completed()
         elif scenario == "oversized_event":
-            await self._scenario_oversized_event(channel, model, params)
+            await self._scenario_oversized_event(channel, model, params, tracker)
         elif scenario == "oversized_header":
+            tracker.mark_entered()
             await self._scenario_oversized_header(channel, model, params)
+            tracker.mark_completed()
         elif scenario == "upstream_error":
-            await self._scenario_upstream_error(channel, model, inferred_status, params)
-        elif scenario == "informational_103":
-            await self._scenario_informational_103(channel, model, params)
+            await self._scenario_upstream_error(
+                channel, model, inferred_status, params, tracker
+            )
+        elif scenario in {"informational_103", "delayed_103"}:
+            await self._scenario_informational_103(
+                reader,
+                channel,
+                model,
+                params,
+                tracker,
+                delayed_default=(scenario == "delayed_103"),
+            )
         elif scenario == "bad_encoding":
+            tracker.mark_entered()
             await self._scenario_bad_encoding(channel, params)
+            tracker.mark_completed()
         elif scenario == "bad_content_type":
+            tracker.mark_entered()
             await self._scenario_bad_content_type(channel, params)
+            tracker.mark_completed()
         elif scenario == "midstream_abort":
+            tracker.mark_entered()
             await self._scenario_midstream_abort(channel, model, params)
+            tracker.mark_aborted()
         elif scenario == "close_delimited":
+            tracker.mark_entered()
             await self._scenario_close_delimited(channel, model)
+            tracker.mark_completed()
         elif scenario == "trailing_incomplete":
+            tracker.mark_entered()
             await self._scenario_trailing_incomplete(channel, model)
+            tracker.mark_completed()
+        elif scenario == "delay_headers":
+            await self._scenario_delay_headers(reader, channel, model, params, tracker)
+        elif scenario == "role_then_stall":
+            await self._scenario_role_then_stall(reader, channel, model, params, tracker)
+        elif scenario == "slow_error_body":
+            await self._scenario_slow_error_body(reader, channel, params, tracker)
+        elif scenario == "burst_stream":
+            await self._scenario_burst_stream(reader, channel, model, params, tracker)
         else:
             await write_json_response(
                 channel,
@@ -1369,6 +1596,7 @@ class MockUpstreamServer:
                     }
                 },
             )
+            tracker.mark_aborted()
 
     @staticmethod
     def _sse_chunked_headers(content_type: str | None = None) -> bytes:
@@ -1417,6 +1645,7 @@ class MockUpstreamServer:
             channel: ResponseChannel,
             model: str,
             params: ScenarioParams,
+            tracker: _DataStreamTracker,
     ) -> None:
         gate_id = params.get_str("x-mock-lockstep-id", "lockstep_id", "default") or "default"
         event_count = params.get_int(
@@ -1431,10 +1660,12 @@ class MockUpstreamServer:
         try:
             channel.write(self._sse_chunked_headers())
             await channel.drain()
+            tracker.mark_entered()
 
             for seq in range(event_count):
                 if reader.at_eof():
                     gate.abandoned = True
+                    tracker.mark_aborted()
                     return
                 event_json = make_openai_chunk_json(
                     content=f"lockstep-{seq}",
@@ -1451,21 +1682,26 @@ class MockUpstreamServer:
                 if outcome != "acked" or reader.at_eof():
                     if outcome == "acked":
                         gate.abandoned = True
+                    tracker.mark_aborted()
                     return
 
             if reader.at_eof():
                 gate.abandoned = True
+                tracker.mark_aborted()
                 return
             channel.write(encode_http_chunk(b"data: [DONE]\n\n"))
             channel.write(FINAL_HTTP_CHUNK)
             await channel.drain()
             gate.completed = True
+            tracker.mark_completed()
         finally:
             gate.active = False
             gate.owner_task = None
             gate.owner_channel = None
             if not gate.completed and not gate.timed_out:
                 gate.abandoned = True
+            if not gate.completed:
+                tracker.mark_aborted()
 
     async def _scenario_fragmented(
             self,
@@ -1554,6 +1790,7 @@ class MockUpstreamServer:
             channel: ResponseChannel,
             model: str,
             params: ScenarioParams,
+            tracker: _DataStreamTracker,
     ) -> None:
         event_bytes = params.get_int(
             "x-mock-event-bytes",
@@ -1582,6 +1819,7 @@ class MockUpstreamServer:
 
         channel.write(self._sse_chunked_headers())
         await channel.drain()
+        tracker.mark_entered()
 
         for i in range(prefix_events):
             ev_json = make_openai_chunk_json(
@@ -1609,6 +1847,9 @@ class MockUpstreamServer:
         if not abort_http:
             channel.write(FINAL_HTTP_CHUNK)
             await channel.drain()
+            tracker.mark_completed()
+        else:
+            tracker.mark_aborted()
 
     async def _scenario_oversized_header(
             self,
@@ -1656,6 +1897,7 @@ class MockUpstreamServer:
             model: str,
             inferred_status: int | None,
             params: ScenarioParams,
+            tracker: _DataStreamTracker,
     ) -> None:
         default_status = inferred_status if inferred_status is not None else 500
         status_code = params.get_int(
@@ -1720,6 +1962,7 @@ class MockUpstreamServer:
 
         channel.write(("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii"))
         await channel.drain()
+        tracker.mark_entered()
 
         if truncate_body:
             # Always send strictly fewer bytes than declared (for len == 1, send 0 bytes).
@@ -1732,6 +1975,7 @@ class MockUpstreamServer:
                     channel.write(partial)
                 await channel.drain()
             # Intentionally close without completing Content-Length or FINAL_HTTP_CHUNK.
+            tracker.mark_aborted()
             return
 
         if use_chunked:
@@ -1744,21 +1988,38 @@ class MockUpstreamServer:
             for pos in range(0, len(body), 8192):
                 channel.write(body[pos: pos + 8192])
                 await channel.drain()
+        tracker.mark_completed()
 
     async def _scenario_informational_103(
             self,
+            reader: asyncio.StreamReader,
             channel: ResponseChannel,
             model: str,
             params: ScenarioParams,
+            tracker: _DataStreamTracker,
+            *,
+            delayed_default: bool = False,
     ) -> None:
+        default_count = 3 if delayed_default else 1
+        default_delay = 250.0 if delayed_default else 0.0
         interim_count = params.get_int(
-            "x-mock-interim-count", "interim_count", 1, minimum=1, maximum=1000
+            "x-mock-interim-count", "interim_count", default_count, minimum=1, maximum=1000
         )
         interim_status = params.get_int(
             "x-mock-interim-status", "interim_status", 103, minimum=100, maximum=199
         )
+        interim_delay_ms = params.get_float(
+            "x-mock-interim-delay-ms", "interim_delay_ms", default_delay, minimum=0.0
+        )
+        delay_s = interim_delay_ms / 1000.0
+
+        tracker.mark_entered()
 
         for i in range(interim_count):
+            if delay_s > 0:
+                if await wait_delay_or_disconnect(reader, delay_s) != "elapsed":
+                    tracker.mark_aborted()
+                    return
             interim = (
                 f"HTTP/1.1 {interim_status} {status_reason(interim_status)}\r\n"
                 f"Link: </hint-{i}.css>; rel=preload; as=style\r\n"
@@ -1766,6 +2027,11 @@ class MockUpstreamServer:
             ).encode("ascii")
             channel.write(interim)
             await channel.drain()
+
+        if delay_s > 0:
+            if await wait_delay_or_disconnect(reader, delay_s) != "elapsed":
+                tracker.mark_aborted()
+                return
 
         channel.write(self._sse_chunked_headers())
         await channel.drain()
@@ -1780,6 +2046,7 @@ class MockUpstreamServer:
         channel.write(encode_http_chunk(b"data: [DONE]\n\n"))
         channel.write(FINAL_HTTP_CHUNK)
         await channel.drain()
+        tracker.mark_completed()
 
     async def _scenario_bad_encoding(
             self, channel: ResponseChannel, params: ScenarioParams
@@ -1885,6 +2152,204 @@ class MockUpstreamServer:
         channel.write(encode_http_chunk(b'data: {"truncated":true'))
         channel.write(FINAL_HTTP_CHUNK)
         await channel.drain()
+
+    async def _scenario_delay_headers(
+            self,
+            reader: asyncio.StreamReader,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
+            tracker: _DataStreamTracker,
+    ) -> None:
+        delay_ms = params.get_float("x-mock-delay-ms", "delay_ms", 1000.0, minimum=0.0)
+        tracker.mark_entered()
+
+        if await wait_delay_or_disconnect(reader, delay_ms / 1000.0) != "elapsed":
+            tracker.mark_aborted()
+            return
+
+        channel.write(self._sse_chunked_headers())
+        ev_json = make_openai_chunk_json(
+            content="delayed-headers-ok", model=model, chunk_id="chatcmpl-delay-0"
+        )
+        channel.write(encode_http_chunk(f"data: {ev_json}\n\n".encode("utf-8")))
+        channel.write(encode_http_chunk(b"data: [DONE]\n\n"))
+        channel.write(FINAL_HTTP_CHUNK)
+        await channel.drain()
+        tracker.mark_completed()
+
+    async def _scenario_role_then_stall(
+            self,
+            reader: asyncio.StreamReader,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
+            tracker: _DataStreamTracker,
+    ) -> None:
+        stall_ms = params.get_float("x-mock-stall-ms", "stall_ms", 1000.0, minimum=0.0)
+        content = params.get_str("x-mock-content", "content", "after-stall") or "after-stall"
+
+        channel.write(self._sse_chunked_headers())
+        role_json = make_openai_chunk_json(
+            role="assistant", model=model, chunk_id="chatcmpl-role-stall-0"
+        )
+        channel.write(encode_http_chunk(f"data: {role_json}\n\n".encode("utf-8")))
+        await channel.drain()
+        tracker.mark_entered()
+
+        if await wait_delay_or_disconnect(reader, stall_ms / 1000.0) != "elapsed":
+            tracker.mark_aborted()
+            return
+
+        content_json = make_openai_chunk_json(
+            content=content, model=model, chunk_id="chatcmpl-role-stall-1"
+        )
+        channel.write(encode_http_chunk(f"data: {content_json}\n\n".encode("utf-8")))
+        channel.write(encode_http_chunk(b"data: [DONE]\n\n"))
+        channel.write(FINAL_HTTP_CHUNK)
+        await channel.drain()
+        tracker.mark_completed()
+
+    async def _scenario_slow_error_body(
+            self,
+            reader: asyncio.StreamReader,
+            channel: ResponseChannel,
+            params: ScenarioParams,
+            tracker: _DataStreamTracker,
+    ) -> None:
+        status_code = params.get_int(
+            "x-mock-status", "status", 500, minimum=400, maximum=599
+        )
+        stall_ms = params.get_float("x-mock-stall-ms", "stall_ms", 1000.0, minimum=0.0)
+        total_bytes = params.get_int(
+            "x-mock-total-bytes", "total_bytes", 100, minimum=20, maximum=1048576
+        )
+        initial_bytes = params.get_int(
+            "x-mock-initial-bytes",
+            "initial_bytes",
+            10,
+            minimum=1,
+            maximum=total_bytes - 1,
+        )
+
+        body = build_exact_size_json_error(total_bytes, status_code)
+        headers = (
+            f"HTTP/1.1 {status_code} {status_reason(status_code)}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii")
+        channel.write(headers + body[:initial_bytes])
+        await channel.drain()
+        tracker.mark_entered()
+
+        if await wait_delay_or_disconnect(reader, stall_ms / 1000.0) != "elapsed":
+            tracker.mark_aborted()
+            return
+
+        channel.write(body[initial_bytes:])
+        await channel.drain()
+        tracker.mark_completed()
+
+    async def _scenario_burst_stream(
+            self,
+            reader: asyncio.StreamReader,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
+            tracker: _DataStreamTracker,
+    ) -> None:
+        event_count = params.get_int(
+            "x-mock-event-count", "event_count", 4096, minimum=1, maximum=200000
+        )
+        event_bytes = params.get_int(
+            "x-mock-event-bytes", "event_bytes", 4096, minimum=128, maximum=65536
+        )
+        write_high = params.get_int(
+            "x-mock-write-high-water",
+            "write_high_water",
+            16384,
+            minimum=1024,
+            maximum=1048576,
+        )
+        write_low = params.get_int(
+            "x-mock-write-low-water",
+            "write_low_water",
+            min(4096, write_high),
+            minimum=0,
+            maximum=write_high,
+        )
+        if event_count * event_bytes > 128 * 1024 * 1024:
+            raise ValueError("burst_stream total payload exceeds 128 MiB safety cap")
+
+        # Validate exact event_bytes layout pre-commit.
+        sample_json = make_openai_chunk_json(
+            content="seq=000000:",
+            model=model,
+            chunk_id="chatcmpl-burst-000000",
+        )
+        base_len = len(f"data: {sample_json}\n\n".encode("utf-8"))
+        if event_bytes < base_len:
+            raise ValueError(
+                f"event_bytes ({event_bytes}) is smaller than minimum burst event ({base_len})"
+            )
+        pad = "B" * (event_bytes - base_len)
+
+        transport = channel.writer.transport
+        if transport is not None:
+            transport.set_write_buffer_limits(high=write_high, low=write_low)
+
+        channel.write(self._sse_chunked_headers())
+        await channel.drain()
+        tracker.mark_entered()
+
+        eof_task = asyncio.create_task(_wait_for_eof(reader))
+        try:
+            for seq in range(event_count):
+                if eof_task.done() or reader.at_eof():
+                    tracker.mark_aborted()
+                    return
+                ev_json = make_openai_chunk_json(
+                    content=f"seq={seq:06d}:{pad}",
+                    model=model,
+                    chunk_id=f"chatcmpl-burst-{seq:06d}",
+                )
+                sse_event = f"data: {ev_json}\n\n".encode("utf-8")
+                channel.write(encode_http_chunk(sse_event))
+                if transport is not None and transport.get_write_buffer_size() >= write_high:
+                    drain_task = asyncio.create_task(channel.drain())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {drain_task, eof_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if eof_task in done and drain_task not in done:
+                            drain_task.cancel()
+                            await asyncio.gather(drain_task, return_exceptions=True)
+                            tracker.mark_aborted()
+                            return
+                        await drain_task
+                    finally:
+                        if not drain_task.done():
+                            drain_task.cancel()
+                            await asyncio.gather(drain_task, return_exceptions=True)
+                else:
+                    await channel.drain()
+
+                if eof_task.done() or reader.at_eof():
+                    tracker.mark_aborted()
+                    return
+                tracker.record_burst_event()
+
+            channel.write(encode_http_chunk(b"data: [DONE]\n\n"))
+            channel.write(FINAL_HTTP_CHUNK)
+            await channel.drain()
+            tracker.mark_completed()
+        finally:
+            if not eof_task.done():
+                eof_task.cancel()
+                await asyncio.gather(eof_task, return_exceptions=True)
 
 
 async def run_server_cli(host: str, port: int, port_file: str | None) -> None:

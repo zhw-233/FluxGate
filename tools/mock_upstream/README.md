@@ -1,6 +1,6 @@
 # Mock SSE Upstream (`tools/mock_upstream/`)
 
-Zero-dependency Python 3 `asyncio` raw-TCP HTTP/1.1 + SSE mock upstream server for deterministic testing of FluxGate (`specs/001-streaming-proxy/spec.md`).
+Zero-dependency Python 3 `asyncio` raw-TCP HTTP/1.1 + SSE mock upstream server for deterministic testing of FluxGate (`specs/001-streaming-proxy/spec.md`, `specs/002-lifecycle-backpressure/spec.md`).
 
 ## Usage
 
@@ -32,7 +32,8 @@ python3 -B -m unittest discover -v -s tools/mock_upstream -p "test_*.py"
   - `POST /_control/lockstep/reset`: abort/retire active owner(s) and clear one or all lockstep gates (monotonic generations never repeat).
   - `POST /_control/next_scenario`: enqueue a non-empty JSON parameter/scenario override object for the next `/v1/chat/completions` request.
   - `GET /_control/requests`: inspect recently received `/v1/chat/completions` requests (method, headers, body).
-  - `POST /_control/reset`: clear recorded requests, queued overrides, and abort/clear all lockstep gates.
+  - `GET /_control/stats`: inspect data-plane-only (`/v1/chat/completions`) live diagnostics (`generation`, `active_connections`, `total_connections`, `entered_streams`, `completed_streams`, `aborted_streams`, `burst_events_written`, `last_abort_monotonic`, and `scenarios`). Excludes `/_control/*` and `/healthz` connections.
+  - `POST /_control/reset`: reset stats counters (incrementing `generation`), clear recorded requests and queued overrides, and abort/retire all active lockstep gates and data-plane streams.
 
 ## Supported Scenarios
 
@@ -46,9 +47,14 @@ python3 -B -m unittest discover -v -s tools/mock_upstream -p "test_*.py"
 | `oversized_event` | Sends a single SSE event of `event_bytes` (default `70000`) with no blank line by default (`prefix_events`), or exact terminated size (`terminate: true`) for `N-1` / `N` / `N+1` boundary tests. Completes HTTP chunked framing (`0\r\n\r\n`) cleanly by default so SSE overflow is independent of HTTP truncation (`abort_http: true` optionally omits `0\r\n\r\n`). |
 | `oversized_header` | Emits an HTTP/1.1 `200` header block of exact raw length `header_bytes` (including status line and `\r\n\r\n`, default `16385`) under fragmented writes (`fragmented`, `seed`, `delay_ms`). |
 | `upstream_error` | Returns configurable status (`status` or `mock-error-401` / `429` / `500` / `mock-error-oversized`), `WWW-Authenticate`, `Retry-After`, exact body size (`error_body_bytes`), optional chunking (`chunked`), or mid-body truncation (`truncate_body`). |
-| `informational_103` | Sends `interim_count` (default `1`) `1xx` interim responses (`interim_status`, default `103`) before final `200 text/event-stream`. |
+| `informational_103` | Sends `interim_count` (default `1`) `1xx` interim responses (`interim_status`, default `103`, optional `interim_delay_ms`, default `0`) before final `200 text/event-stream`. |
+| `delayed_103` | Sends spaced `103 Early Hints` interim responses (`interim_count`, default `3`; `interim_delay_ms`, default `250`) before final `200 text/event-stream`, aborting early if peer disconnects. |
 | `bad_encoding` | Returns `200 text/event-stream` with `Content-Encoding: gzip` (configurable via `content_encoding`). |
 | `bad_content_type` | Returns `200` with `Content-Type: text/event-stream-invalid` (`content_type`) and bounded JSON body. |
 | `midstream_abort` | Emits `events` (default `2`) valid chunked SSE events then closes TCP abruptly without `0\r\n\r\n` or `data: [DONE]`. |
 | `close_delimited` | Streams `200 text/event-stream` with neither `Transfer-Encoding` nor `Content-Length`, closing cleanly at EOF. |
 | `trailing_incomplete` | Sends 1 complete SSE event followed by an unterminated `data:` fragment before clean `0\r\n\r\n`. |
+| `delay_headers` | Increments `entered_streams` once POST is parsed, waits `delay_ms` (default `1000`) while monitoring for early EOF/reset, then sends `200 text/event-stream` + `[DONE]`. |
+| `role_then_stall` | Immediately writes `200 text/event-stream` + one `role`-only SSE event, increments `entered_streams`, stalls `stall_ms` (default `1000`) while monitoring for early EOF/reset, then emits content (`content`) + `[DONE]`. |
+| `slow_error_body` | Writes HTTP `status` (default `500`) with `Content-Length: total_bytes` (default `100`) and `initial_bytes` (default `10`), increments `entered_streams`, stalls `stall_ms` while monitoring for early EOF/reset, then writes remaining bytes. |
+| `burst_stream` | Sets explicit small write watermarks (`write_high_water` default `16384`, `write_low_water` default `4096`), streams `event_count` (default `4096`) SSE events of `event_bytes` (default `4096`), incrementing `burst_events_written` only after each `drain()` completes, and aborts promptly on peer disconnect. |
