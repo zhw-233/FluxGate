@@ -1,6 +1,8 @@
 #include "fluxgate/server.hpp"
 
 #include <boost/asio/co_spawn.hpp>
+#include <boost/system/errc.hpp>
+#include <chrono>
 #include <exception>
 #include <iostream>
 #include <utility>
@@ -11,9 +13,20 @@ namespace fluxgate {
 namespace asio = boost::asio;
 using asio::ip::tcp;
 
+namespace {
+
+bool is_resource_exhaustion(const boost::system::error_code& ec) noexcept {
+  return ec == asio::error::no_descriptors ||
+         ec == boost::system::errc::too_many_files_open_in_system || ec == asio::error::no_memory ||
+         ec == asio::error::no_buffer_space;
+}
+
+}  // namespace
+
 Server::Server(asio::io_context& context, Config config)
     : config_(std::move(config)),
       acceptor_(context),
+      accept_backoff_(context),
       admission_(std::make_shared<AdmissionController>(config_)),
       stats_(std::make_shared<GatewayStats>()) {
   tcp::resolver resolver(context);
@@ -37,6 +50,15 @@ void Server::accept_next() {
     }
     if (ec) {
       std::cerr << "fluxgate: accept failed: " << ec.message() << '\n';
+      if (is_resource_exhaustion(ec)) {
+        accept_backoff_.expires_after(std::chrono::milliseconds(50));
+        accept_backoff_.async_wait([this, weak](boost::system::error_code timer_ec) {
+          if (!timer_ec && !weak.expired() && acceptor_.is_open()) {
+            accept_next();
+          }
+        });
+        return;
+      }
     } else {
       // A late DNS completion may outlive the open session and its registry.
       const auto erase = [weak](const std::shared_ptr<Session>& session) {
@@ -67,6 +89,11 @@ void Server::accept_next() {
 }
 
 void Server::stop() noexcept {
+  try {
+    accept_backoff_.cancel();
+  } catch (...) {
+    // Closing the acceptor and stopping sessions must still progress.
+  }
   boost::system::error_code ignored;
   acceptor_.close(ignored);
   while (!sessions_->empty()) {

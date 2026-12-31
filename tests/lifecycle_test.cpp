@@ -339,6 +339,101 @@ TEST_F(SessionTest, GatewayTimeoutClosesBeforeDelayedResolverCompletes) {
   EXPECT_EQ(stats->to_json(*admission), snapshot);
 }
 
+TEST_F(SessionTest, RepeatedDelayedResolverTimeoutsReleasePendingRequestBodiesImmediately) {
+  // P1-3 regression: repeated DNS stalls with max_in_flight=1 must release both the admission
+  // slot and the large request payload immediately on 504 before any delayed resolver returns.
+  config.max_in_flight = 1;
+  config.first_response_timeout_ms = 5;
+  admission = std::make_shared<AdmissionController>(config);
+
+  constexpr std::size_t body_bytes = 256 * 1024;
+  constexpr int rounds = 5;
+  const std::string request_wire =
+      "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+      std::to_string(body_bytes) + "\r\nConnection: close\r\n\r\n" + std::string(body_bytes, 'z');
+
+  std::vector<std::shared_ptr<DelayedResolver>> resolvers;
+  std::vector<std::weak_ptr<Session>> sessions;
+  std::vector<bool> done_flags(rounds, false);
+  resolvers.reserve(rounds);
+  sessions.reserve(rounds);
+
+  for (int i = 0; i < rounds; ++i) {
+    io.restart();
+    tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
+    tcp::socket round_client(io);
+    round_client.connect(listener.local_endpoint());
+    auto server_socket = listener.accept();
+
+    // Send 256 KiB asynchronously while driving io so large writes never deadlock loopback.
+    bool wrote_req = false;
+    asio::async_write(round_client, asio::buffer(request_wire), [&](auto ec, auto) {
+      ASSERT_FALSE(ec);
+      wrote_req = true;
+    });
+
+    auto delayed = std::make_shared<DelayedResolver>();
+    int round_closed = 0;
+    auto session = std::make_shared<Session>(std::move(server_socket), config, admission, stats,
+                                             delayed, [&](const auto&) { ++round_closed; });
+    resolvers.push_back(delayed);
+    sessions.push_back(session);
+    asio::co_spawn(io, session->run(), [&, i, session](std::exception_ptr error) {
+      EXPECT_FALSE(error);
+      done_flags[static_cast<std::size_t>(i)] = true;
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while ((!wrote_req || !delayed->started) && io.run_one_until(deadline)) {
+    }
+    ASSERT_TRUE(wrote_req);
+    ASSERT_TRUE(delayed->started);
+    EXPECT_EQ(admission->in_flight(), 1U);
+    EXPECT_EQ(session->pending_outbound_bytes(), body_bytes);
+
+    while (round_closed == 0 && io.run_one_until(deadline)) {
+    }
+    ASSERT_EQ(round_closed, 1);
+    EXPECT_TRUE(delayed->cancelled);
+    EXPECT_EQ(admission->in_flight(), 0U);
+    EXPECT_EQ(stats->to_json(*admission).at("active_connections"), 0);
+    // Request body MUST already be freed even though the delayed resolver has not completed!
+    EXPECT_EQ(session->pending_outbound_bytes(), 0U);
+    EXPECT_FALSE(done_flags[static_cast<std::size_t>(i)]);
+
+    boost::beast::flat_buffer resp_buf;
+    http::response<http::string_body> received;
+    http::read(round_client, resp_buf, received);
+    EXPECT_EQ(received.result(), http::status::gateway_timeout);
+    EXPECT_EQ(nlohmann::json::parse(received.body()).at("error").at("type"), "gateway_error");
+  }
+
+  // All 5 resolvers are still pending, yet aggregate retained request payload bytes == 0.
+  std::size_t total_retained = 0;
+  for (const auto& weak : sessions) {
+    const auto live = weak.lock();
+    ASSERT_TRUE(live);
+    total_retained += live->pending_outbound_bytes();
+  }
+  EXPECT_EQ(total_retained, 0U);
+
+  // Now complete every late resolver and verify clean teardown with zero UAF.
+  io.restart();
+  for (auto& delayed : resolvers) {
+    delayed->lookup.run();
+  }
+  io.run_for(2s);
+  for (int i = 0; i < rounds; ++i) {
+    EXPECT_TRUE(done_flags[static_cast<std::size_t>(i)]);
+    EXPECT_TRUE(sessions[static_cast<std::size_t>(i)].expired());
+  }
+  const auto final_stats = stats->to_json(*admission);
+  EXPECT_EQ(final_stats.at("active_connections"), 0);
+  EXPECT_EQ(final_stats.at("in_flight"), 0);
+  EXPECT_EQ(final_stats.at("admitted_total"), rounds);
+  EXPECT_EQ(final_stats.at("close_reasons").at("upstream_timeout"), rounds);
+}
+
 TEST_F(SessionTest, PartialHeadTimeoutSuppressesBody) {
   config.request_read_timeout_ms = 10;
   start("HEAD /stats HTTP/1.1\r\nHost:");

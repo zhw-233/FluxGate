@@ -2,6 +2,7 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <memory>
 #include <unordered_set>
 
@@ -29,6 +30,7 @@ class Server {
 
   const Config config_;
   boost::asio::ip::tcp::acceptor acceptor_;
+  boost::asio::steady_timer accept_backoff_;
   const std::shared_ptr<AdmissionController> admission_;
   const std::shared_ptr<GatewayStats> stats_;
   using Sessions = std::unordered_set<std::shared_ptr<Session>>;

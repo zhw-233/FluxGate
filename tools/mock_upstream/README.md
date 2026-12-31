@@ -2,6 +2,8 @@
 
 Zero-dependency Python 3 `asyncio` raw-TCP HTTP/1.1 + SSE mock upstream server for deterministic testing of FluxGate (`specs/001-streaming-proxy/spec.md`, `specs/002-lifecycle-backpressure/spec.md`).
 
+> **Test-only notice**: Diagnostic endpoints (`/_control/requests`, `/_control/stats`) expose recorded synthetic headers and bodies for automated verification. Never use real production credentials against this server, and call `POST /_control/reset` between benchmark samples so completed lockstep gate metadata and queued overrides do not accumulate across runs.
+
 ## Usage
 
 Run standalone:

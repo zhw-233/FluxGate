@@ -3,7 +3,7 @@
 **English** | [简体中文](DESIGN.zh-CN.md)
 
 **Project**: FluxGate — C++20 LLM Streaming Gateway & Cross-Event Text Redaction  
-**Status**: Day 0 Baseline (Jointly Reviewed Scope & Architecture)
+**Status**: Week 2 Complete (`001-streaming-proxy` & `002-lifecycle-backpressure` verified)
 
 ---
 
@@ -59,9 +59,9 @@ An upstream may split `"password"` across events and JSON escapes, e.g., event 1
 Proxying non-idempotent `POST /v1/chat/completions` requires separating four distinct moments (RFC 9110 §9.2.2):
 
 1. **Upstream Request Sent (`T_upstream_sent`)**: Upstream may already be running inference and incurring cost. **Default policy: never auto-retry `POST` after this point.**
-2. **Downstream Commitment Initiated (`T_headers_commit_started`)**: Set *immediately before* starting `async_write_header` for the downstream `200 text/event-stream` response. Before this point, FluxGate may still return a pre-commit JSON HTTP error (`400`/`413`/`417`/`429`/`502`/`504`). Once set, any failure (including a partial header write error) MUST transition straight to `Closing` and close the connection—never emit a second HTTP response or violate the single-writer invariant.
-3. **Downstream Headers Written (`T_headers_written`)**: Observability timestamp recorded when the downstream header write completes cleanly.
-4. **First Non-Empty Text Delivered (`T_first_content`)**: The first event carrying non-empty `delta.content` is flushed downstream (the first SSE frame may only contain `role: "assistant"`). Benchmark TTFT measures `T_first_content`.
+2. **Downstream Commitment Initiated (`T_headers_commit_started`)**: Set *immediately before* starting `async_write_header` for the downstream `200 text/event-stream` response (enforced by one-shot `ResponseClaim`). Before this point, FluxGate may still return a pre-commit JSON HTTP error (`400`/`404`/`405`/`408`/`413`/`415`/`417`/`429`/`431`/`502`/`504`/`505`). Once set, any failure (including a partial header write error) MUST transition straight to `Closing` and close the connection—never emit a second HTTP response or violate the single-writer invariant.
+3. **Downstream Headers Written (`T_headers_written`)**: Lifecycle milestone when the downstream header write completes cleanly (benchmarked externally by test harnesses in Week 3).
+4. **First Non-Empty Text Delivered (`T_first_content`)**: Lifecycle milestone when the first event carrying non-empty `delta.content` is flushed downstream (the first SSE frame may only contain `role: "assistant"`). Benchmark TTFT measures `T_first_content`.
 
 ### 3.2 HTTP Completion vs Premature EOF Semantics
 
@@ -72,7 +72,7 @@ FluxGate explicitly separates four stream termination outcomes (RFC 9112 §8):
 3. **Application `[DONE]` Marker**: Upstream sent `data: [DONE]` as an SSE event; this is forwarded downstream verbatim as application payload and does not substitute for HTTP framing validity.
 4. **Abnormal Abort**: Upstream TCP EOF before `parser.is_done()` (`beast::http::error::partial_message`), malformed HTTP framing, `max_sse_event_bytes` overflow, I/O error, timeout, or client cancellation.
 
-**Downstream Termination Rule**: Emit the downstream terminating HTTP chunk (`0\r\n\r\n`) **only** on normal HTTP completion (outcomes 1 or 2 with no framer error). On any abnormal abort (outcome 4), close the downstream TCP socket **without** writing the terminating `0\r\n\r\n` chunk and **without** synthesizing `data: [DONE]`, so the client observes both transport/HTTP truncation and absence of `[DONE]`.
+**Downstream Termination Rule**: Emit the downstream terminating HTTP chunk (`0\r\n\r\n`) **only** on normal HTTP completion (outcomes 1 or 2 with no framer error). On any abnormal abort (outcome 4), close the downstream TCP socket **without** initiating a terminating `0\r\n\r\n` chunk and **without** synthesizing `data: [DONE]` (bytes already accepted by the kernel or an application `[DONE]` already forwarded prior to the abort cannot be retracted), so the client observes transport/HTTP truncation.
 
 ### 3.3 Request State Machine
 
@@ -80,22 +80,27 @@ FluxGate explicitly separates four stream termination outcomes (RFC 9112 §8):
 stateDiagram-v2
     [*] --> Accepted
     Accepted --> ReadingClientRequest
-    ReadingClientRequest --> RejectingPreCommit: malformed / >max_request_header / >max_request_body / Expect / wrong route
-    ReadingClientRequest --> Admitting: valid request
+    ReadingClientRequest --> RejectingPreCommit: 200 admin (/healthz, /stats) or 400/404/405/408/413/415/417/431/505
+    ReadingClientRequest --> Admitting: valid POST /v1/chat/completions
     Admitting --> RejectingPreCommit: RPM or max in-flight exceeded (429)
-    Admitting --> ConnectingUpstream: admitted (in_flight++)
+    Admitting --> ConnectingUpstream: admitted (InFlightGuard acquired)
     ConnectingUpstream --> RejectingPreCommit: connect error / timeout (502/504)
+    ConnectingUpstream --> Closing: client disconnect detected
     ConnectingUpstream --> SendingUpstreamRequest: connected
     SendingUpstreamRequest --> RejectingPreCommit: write error / timeout (502/504)
+    SendingUpstreamRequest --> Closing: client disconnect detected
     SendingUpstreamRequest --> WaitingUpstreamHeaders: request sent (non-idempotent)
-    WaitingUpstreamHeaders --> RejectingPreCommit: upstream error / non-200 / bad encoding / first-response timeout
+    WaitingUpstreamHeaders --> RejectingPreCommit: upstream error / bad encoding / first-response timeout (502/504)
     WaitingUpstreamHeaders --> Closing: client disconnect detected
-    WaitingUpstreamHeaders --> WritingDownstreamHeaders: HTTP 200 text/event-stream (T_headers_commit_started)
+    WaitingUpstreamHeaders --> Relaying: non-200 or non-SSE upstream response
+    Relaying --> RejectingPreCommit: bounded error body complete / overflow (502) / idle timeout (504)
+    Relaying --> Closing: client disconnect detected
+    WaitingUpstreamHeaders --> WritingDownstreamHeaders: HTTP 200 text/event-stream (ResponseClaim)
     WritingDownstreamHeaders --> Closing: header write error / timeout / client disconnect
     WritingDownstreamHeaders --> Streaming: headers written (T_headers_written)
     Streaming --> Closing: HTTP complete / idle or write timeout / client disconnect / partial_message / oversized event
-    RejectingPreCommit --> Closing: error response sent or write failed
-    Closing --> Closed: close_once() tears down sockets, cancels timers, decrements in_flight once
+    RejectingPreCommit --> Closing: buffered response sent, timed out, or write failed
+    Closing --> Closed: close_once() tears down sockets, cancels timers, frees pending body, releases InFlightGuard once
     Closed --> [*]
 ```
 
@@ -121,7 +126,7 @@ All Week 1–3 core sessions run on a **single-threaded `asio::io_context`**. Th
    - `asio::cancellation_signal` holds only a **single slot**; FluxGate **never** binds multiple concurrent operations to one `cancellation_signal`.
    - **Stale timer protection**: Cancelling an `asio::steady_timer` cannot retract a completion handler already queued with success on `io_context`. Every timer arm increments a monotonic `timer_generation_` (paired with the expected `State`); timeout handlers verify both `state_ == expected_state` and `gen == timer_generation_` before acting.
    - **Boost compatibility (`BOOST_ASIO_NO_DEPRECATED`)**: Call `timer.cancel()` (not deprecated `timer.cancel(ec)`) and wrap teardown inside exception-safe `close_once(CloseReason)`.
-   - `Session::close_once(CloseReason)` runs on the single-threaded `io_context`, guarded by `if (closed_) return; closed_ = true;`, cancels all timers, closes both sockets, and decrements `in_flight` **at most once** via an explicit `admitted_` flag.
+   - `Session::close_once(CloseReason)` runs on the single-threaded `io_context`, guarded by `if (closed_) return; closed_ = true;`, disarms `PhaseTimer`, cancels `EndpointResolver`, closes both sockets, frees any unstarted outbound request body immediately (`pending_outbound_.reset()`), and releases the RAII `InFlightGuard` **at most once**.
 
 ### 4.2 Client Disconnect Detection Across Pre-TTFT & Upstream Waits (Week 2)
 

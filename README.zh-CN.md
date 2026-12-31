@@ -6,7 +6,7 @@
 
 > **当前项目状态 — 第 2 周已完成（`002-lifecycle-backpressure`）**：已完成加固版单线程 C++20 `Boost.Asio`/`Boost.Beast` HTTP/1.1 + SSE 流式网关（`POST /v1/chat/completions`、`GET /healthz`、`GET /stats`），具备排他性 `ResponseClaim` 单一响应所有权、带代际校验的四阶段超时（`RequestRead` / 累计 `FirstResponse` / `StreamIdle` / `DownstreamWrite`）、非阻塞 1 字节 `MSG_PEEK` 客户端断连级联取消、基于防溢出整数缩放的每 API Key RPM 令牌桶（O(1) 有界 LRU）+ 全局/单 Key 最大在途流准入控制、幂等 `close_once()` 资源回收、确定性故障注入 Mock 上游，以及全量 Debug + ASan/UBSan + OpenAI SDK 自动化验证。跨事件 AC 文本脱敏与 4 组自对照基准测试按第 3 周路线推进。
 >
-> *运行边界说明*：`rpm_limit` 与有效 `rpm_burst` 在启动时按精确 `60e9` 整数缩放容量校验上限（`rpm_limit <= UINT64_MAX / 1e9`、`effective_burst <= UINT64_MAX / 60e9`）；当触发 `FirstResponse` 超时或关机时，两端套接字、`active_connections` 与 `in_flight` 槽位均在 `close_once()` 中立即释放，而阻塞在操作系统 `getaddrinfo()` 中的 DNS 解析线程会异步结束并安全丢弃迟到结果。
+> *运行边界说明*：`rpm_limit` 与有效 `rpm_burst` 在启动时按精确 `60e9` 整数缩放容量校验上限（`rpm_limit <= UINT64_MAX / 1e9`、`effective_burst <= UINT64_MAX / 60e9`）；当触发 `FirstResponse` 超时或关机时，两端套接字、`active_connections`、`in_flight` 槽位及未发出的请求体均在 `close_once()` 中立即释放，而阻塞在操作系统 `getaddrinfo()` 中的 DNS 解析线程会异步结束并安全丢弃迟到结果（优雅停服时进程退出会等待活跃解析线程结束）。
 
 ## 规划核心能力
 

@@ -3,7 +3,7 @@
 [English](DESIGN.md) | **简体中文**
 
 **项目**：FluxGate —— C++20 大模型流式接入网关与跨事件文本脱敏  
-**状态**：Day 0 基线（已完成联合审查）
+**状态**：第 2 周已完成（`001-streaming-proxy` 与 `002-lifecycle-backpressure` 已验收）
 
 ---
 
@@ -59,9 +59,9 @@ flowchart LR
 代理非幂等请求 `POST /v1/chat/completions` 必须区分以下四个时刻（RFC 9110 §9.2.2）：
 
 1. **上游请求已发出（`T_upstream_sent`）**：上游可能已开始推理并产生费用。**默认策略：此后绝不自动重试 `POST`。**
-2. **下游承诺已启动（`T_headers_commit_started`）**：在发起下游 `200 text/event-stream` 响应头 `async_write_header` **之前**立即置位。此前仍可返回预提交 JSON HTTP 错误（`400`/`413`/`417`/`429`/`502`/`504`）；一旦置位，任何失败（包括响应头只写了一半出错）必须直接转入 `Closing` 关闭连接，绝不写出第二个 HTTP 响应或破坏单写者不变量。
-3. **下游响应头写完（`T_headers_written`）**：响应头完整写出后的观测时间戳。
-4. **首条非空文本送达（`T_first_content`）**：第一条携带非空 `delta.content` 的事件刷给下游的时刻（首条 SSE 事件可能仅含 `role: "assistant"`）。压测 TTFT 统计的是 `T_first_content`。
+2. **下游承诺已启动（`T_headers_commit_started`）**：在发起下游 `200 text/event-stream` 响应头 `async_write_header` **之前**立即置位（由一次性 `ResponseClaim` 保证）。此前仍可返回预提交 JSON HTTP 错误（`400`/`404`/`405`/`408`/`413`/`415`/`417`/`429`/`431`/`502`/`504`/`505`）；一旦置位，任何失败（包括响应头只写了一半出错）必须直接转入 `Closing` 关闭连接，绝不写出第二个 HTTP 响应或破坏单写者不变量。
+3. **下游响应头写完（`T_headers_written`）**：响应头完整写出的生命周期节点（第 3 周压测在测试端外部采样）。
+4. **首条非空文本送达（`T_first_content`）**：第一条携带非空 `delta.content` 的事件刷给下游的生命周期节点（首条 SSE 事件可能仅含 `role: "assistant"`）。压测 TTFT 统计的是 `T_first_content`。
 
 ### 3.2 HTTP 正常完成 vs 异常提前 EOF 的四种终止语义
 
@@ -72,7 +72,7 @@ FluxGate 严格区分四种流结束结果（RFC 9112 §8）：
 3. **应用层 `[DONE]` 标记**：上游发送的 `data: [DONE]` 属于应用载荷，原样转发，不能替代 HTTP 传输帧完整性。
 4. **异常中止**：在 `parser.is_done()` 前出现 TCP EOF（`beast::http::error::partial_message`）、畸形 HTTP 帧、`max_sse_event_bytes` 溢出、I/O 错误、超时或客户端取消。
 
-**下游收尾铁律**：**仅在**正常 HTTP 完成（情况 1 或 2 且无组装器错误）时向下游写出 HTTP 终结块 `0\r\n\r\n`。任何异常中止（情况 4）都必须直接关闭下游 TCP 连接，**不写 `0\r\n\r\n`、不伪造 `data: [DONE]`**，确保客户端在传输层与应用层都能准确感知流截断。
+**下游收尾铁律**：**仅在**正常 HTTP 完成（情况 1 或 2 且无组装器错误）时向下游写出 HTTP 终结块 `0\r\n\r\n`。任何异常中止（情况 4）都必须直接关闭下游 TCP 连接，**不再发起 `0\r\n\r\n` 写出、不伪造 `data: [DONE]`**（异常前已交付内核的字节或已转发的应用 `[DONE]` 无法撤回），确保客户端在传输层准确感知流截断。
 
 ### 3.3 请求状态机
 
@@ -80,22 +80,27 @@ FluxGate 严格区分四种流结束结果（RFC 9112 §8）：
 stateDiagram-v2
     [*] --> Accepted
     Accepted --> ReadingClientRequest
-    ReadingClientRequest --> RejectingPreCommit: 畸形 / 头或体超限 / Expect / 非法路由
-    ReadingClientRequest --> Admitting: 合法请求
+    ReadingClientRequest --> RejectingPreCommit: 200 管理端点 (/healthz, /stats) 或 400/404/405/408/413/415/417/431/505
+    ReadingClientRequest --> Admitting: 合法 POST /v1/chat/completions
     Admitting --> RejectingPreCommit: 超 RPM 或超最大在途数 (429)
-    Admitting --> ConnectingUpstream: 准入通过 (in_flight++)
+    Admitting --> ConnectingUpstream: 准入通过 (获取 InFlightGuard)
     ConnectingUpstream --> RejectingPreCommit: 建连失败 / 超时 (502/504)
+    ConnectingUpstream --> Closing: 探测到客户端断连
     ConnectingUpstream --> SendingUpstreamRequest: 已连接
     SendingUpstreamRequest --> RejectingPreCommit: 写失败 / 超时 (502/504)
+    SendingUpstreamRequest --> Closing: 探测到客户端断连
     SendingUpstreamRequest --> WaitingUpstreamHeaders: 请求已发 (进入非幂等区)
-    WaitingUpstreamHeaders --> RejectingPreCommit: 上游报错 / 非 200 / 非法编码 / 首响应超时
+    WaitingUpstreamHeaders --> RejectingPreCommit: 上游报错 / 非法编码 / 首响应超时 (502/504)
     WaitingUpstreamHeaders --> Closing: 探测到客户端断连
-    WaitingUpstreamHeaders --> WritingDownstreamHeaders: 200 text/event-stream (T_headers_commit_started)
+    WaitingUpstreamHeaders --> Relaying: 非 200 或非 SSE 上游响应
+    Relaying --> RejectingPreCommit: 有界错误体读完 / 超限 (502) / 空闲超时 (504)
+    Relaying --> Closing: 探测到客户端断连
+    WaitingUpstreamHeaders --> WritingDownstreamHeaders: 200 text/event-stream (ResponseClaim)
     WritingDownstreamHeaders --> Closing: 写头失败 / 超时 / 客户端断连
     WritingDownstreamHeaders --> Streaming: 响应头写完 (T_headers_written)
     Streaming --> Closing: HTTP 完成 / 空闲或写超时 / 断连 / partial_message / 事件超限
-    RejectingPreCommit --> Closing: 错误响应写完或写失败
-    Closing --> Closed: close_once() 关双端 socket、消定时器、in_flight 仅减一次
+    RejectingPreCommit --> Closing: 缓冲响应写完、写超时或写失败
+    Closing --> Closed: close_once() 关双端 socket、消定时器、释放待发请求体、单次释放 InFlightGuard
     Closed --> [*]
 ```
 
@@ -121,7 +126,7 @@ stateDiagram-v2
    - `asio::cancellation_signal` 仅有单个槽位，**绝不**将多个并发操作绑定至同一信号。
    - **陈旧超时回调防护**：取消 `asio::steady_timer` 无法撤回已触发并排队在 `io_context` 中的成功回调。每次设定时器递增单调 `timer_generation_` 并绑定预期状态；回调执行前必须核验 `state_ == expected_state && gen == timer_generation_`。
    - **兼容 `BOOST_ASIO_NO_DEPRECATED`**：调用 `timer.cancel()`（而非已弃用的 `timer.cancel(ec)`），并在异常安全的 `close_once(CloseReason)` 中统一清理。
-   - `Session::close_once(CloseReason)` 在单线程 `io_context` 上以 `if (closed_) return; closed_ = true;` 保证幂等，取消全部定时器、关闭双端 socket，并通过 `admitted_` 标志确保 `in_flight` 最多扣减一次。
+   - `Session::close_once(CloseReason)` 在单线程 `io_context` 上以 `if (closed_) return; closed_ = true;` 保证幂等，解除 `PhaseTimer`、取消 `EndpointResolver`、关闭双端 socket、立即释放未发出的请求体（`pending_outbound_.reset()`），并通过 RAII `InFlightGuard` 确保在途槽位最多释放一次。
 
 ### 4.2 覆盖首字前与上游等待期的客户端断连探测（第 2 周）
 

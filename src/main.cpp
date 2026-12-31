@@ -12,6 +12,9 @@
 #include "fluxgate/version.hpp"
 
 int main(int argc, char* argv[]) {
+#ifdef SIGPIPE
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
   try {
     const std::vector<std::string_view> args(argv + 1, argv + argc);
     auto options = fluxgate::parse_cli(args);

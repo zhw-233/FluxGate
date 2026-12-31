@@ -123,10 +123,11 @@ asio::awaitable<void> Session::read_header(tcp::socket& stream, beast::flat_buff
     throw system_error(http::error::bad_field);
   }
   // Beast removes chunk framing but does not decode other transfer codings.
+  // RFC 9112 §6.1 prohibits Transfer-Encoding in HTTP/1.0 messages.
   const auto& message = parser.get();
   const auto encodings = message.count(http::field::transfer_encoding);
   if (encodings > 1 ||
-      (encodings == 1 && (!parser.chunked() ||
+      (encodings == 1 && (message.version() < 11 || !parser.chunked() ||
                           !beast::iequals(message[http::field::transfer_encoding], "chunked")))) {
     throw system_error(http::error::bad_transfer_encoding);
   }
@@ -320,6 +321,9 @@ void Session::stop() noexcept {
 
 void Session::close_upstream() noexcept {
   resolver_->cancel();
+  if (!writing_upstream_) {
+    pending_outbound_.reset();
+  }
   error_code ignored;
   upstream_.shutdown(tcp::socket::shutdown_both, ignored);
   upstream_.close(ignored);
@@ -378,9 +382,18 @@ bool Session::claim_buffered() noexcept {
   if (closed_ || !response_claim_.try_claim()) {
     return false;
   }
+  const bool had_upstream = state_ == State::ConnectingUpstream ||
+                            state_ == State::SendingUpstreamRequest ||
+                            state_ == State::WaitingUpstreamHeaders || state_ == State::Relaying;
   state_ = State::RejectingPreCommit;
   disconnect_watch_active_ = false;
   timer_.disarm();
+  if (had_upstream) {
+    // Release upstream socket, pending request body, and admission slot immediately
+    // without waiting for a potentially slow downstream error write or stuck DNS lookup.
+    close_upstream();
+    in_flight_guard_.release();
+  }
   return true;
 }
 
@@ -393,10 +406,6 @@ void Session::pre_commit_timeout() {
     // No downstream write or disconnect watch has been started in this phase.
     error_code ignored;
     downstream_.cancel(ignored);
-  } else {
-    // A blocking OS lookup can outlive the 504, both sockets and the slot.
-    close_upstream();
-    in_flight_guard_.release();
   }
   const auto status =
       reading_request ? http::status::request_timeout : http::status::gateway_timeout;
@@ -549,7 +558,6 @@ asio::awaitable<void> Session::handle_request() {
                  self->pre_commit_timeout();
                }
              });
-  Request outbound(http::verb::post, chat_path, 11);
   {
     beast::flat_buffer buffer(config_.max_request_header_bytes + http_read_size);
     http::request_parser<http::string_body> parser;
@@ -559,8 +567,10 @@ asio::awaitable<void> Session::handle_request() {
     }
     auto& request = parser.get();
     head_request_ = request.method() == http::verb::head;
-    if (request.version() == 11 &&
-        (request.count(http::field::host) != 1 || !valid_authority(request[http::field::host]))) {
+    if (request.version() != 11) {
+      co_return co_await send_json(http::status::http_version_not_supported);
+    }
+    if (request.count(http::field::host) != 1 || !valid_authority(request[http::field::host])) {
       co_return co_await send_json(http::status::bad_request);
     }
     const bool admin = request.target() == "/healthz" || request.target() == "/stats";
@@ -582,6 +592,12 @@ asio::awaitable<void> Session::handle_request() {
     if (request.find(http::field::expect) != request.end()) {
       co_return co_await send_json(http::status::expectation_failed);
     }
+    const auto [ce_first, ce_last] = request.equal_range(http::field::content_encoding);
+    for (auto it = ce_first; it != ce_last; ++it) {
+      if (!beast::iequals(trim_ows(it->value()), "identity")) {
+        co_return co_await send_json(http::status::unsupported_media_type);
+      }
+    }
     // Snapshot both identity and forwarded fields before Beast can merge trailers.
     const auto key = extract_admission_key(request);
     if (!key) {
@@ -591,6 +607,7 @@ asio::awaitable<void> Session::handle_request() {
     if (parser.content_length().value_or(0) > config_.max_request_body_bytes) {
       co_return co_await send_json(http::status::payload_too_large);
     }
+    auto& outbound = pending_outbound_.emplace(http::verb::post, chat_path, 11);
     copy_fields(request, outbound,
                 {http::field::content_type, http::field::authorization, http::field::accept});
     while (!parser.is_done()) {
@@ -604,12 +621,13 @@ asio::awaitable<void> Session::handle_request() {
     auto result = admission_->try_admit(*key);
     stats_->record_admission(result.status);
     if (result.status != AdmissionStatus::Admitted) {
+      pending_outbound_.reset();
       co_return co_await send_rate_limit(result);
     }
     in_flight_guard_ = std::move(result.guard);
     outbound.body() = std::move(request.body());
   }  // Discard the parser and any coalesced pipelined bytes before watching the socket.
-  co_await send_upstream(std::move(outbound));
+  co_await send_upstream();
   if (closed_ || response_claim_.claimed()) {
     co_return;
   }
@@ -617,7 +635,7 @@ asio::awaitable<void> Session::handle_request() {
   co_await read_response();
 }
 
-asio::awaitable<void> Session::send_upstream(Request outbound) {
+asio::awaitable<void> Session::send_upstream() {
   state_ = State::ConnectingUpstream;
   first_response_deadline_ =
       PhaseTimer::Clock::now() + milliseconds(config_.first_response_timeout_ms);
@@ -641,22 +659,32 @@ asio::awaitable<void> Session::send_upstream(Request outbound) {
   const auto& host = config_.upstream_host;
   const auto port = std::to_string(config_.upstream_port);
   const auto authority = host.find(':') == std::string::npos ? host : "[" + host + "]";
+  auto& outbound = *pending_outbound_;
   outbound.set(http::field::host, authority + ":" + port);
   outbound.set(http::field::accept_encoding, "identity");
   outbound.set(http::field::connection, "close");
   outbound.content_length(outbound.body().size());
 
   const auto endpoints = co_await resolver_->async_resolve(host, port);
-  if (closed_ || response_claim_.claimed()) {
+  if (closed_ || response_claim_.claimed() || !pending_outbound_) {
     co_return;
   }
   co_await asio::async_connect(upstream_, endpoints, use_awaitable);
-  if (closed_ || response_claim_.claimed()) {
+  if (closed_ || response_claim_.claimed() || !pending_outbound_) {
     co_return;
   }
   state_ = State::SendingUpstreamRequest;
   upstream_.set_option(tcp::no_delay(true), ec);
-  co_await http::async_write(upstream_, outbound, use_awaitable);
+  struct UpstreamWriteGuard {
+    Session* self;
+    ~UpstreamWriteGuard() {
+      self->writing_upstream_ = false;
+      self->pending_outbound_.reset();
+    }
+  };
+  writing_upstream_ = true;
+  const UpstreamWriteGuard write_guard{this};
+  co_await http::async_write(upstream_, *pending_outbound_, use_awaitable);
 }
 
 asio::awaitable<void> Session::read_response() {
@@ -706,7 +734,8 @@ asio::awaitable<void> Session::relay(ResponseParser& parser) {
   response.version(11);
   response.result(parser.get().result_int());
   copy_fields(parser.get(), response,
-              {http::field::content_type, http::field::retry_after, http::field::www_authenticate});
+              {http::field::content_type, http::field::retry_after, http::field::www_authenticate,
+               http::field::allow});
   if (response.result() == http::status::not_modified &&
       !connection_field(parser.get(), http::field::content_length)) {
     response.content_length(parser.content_length());

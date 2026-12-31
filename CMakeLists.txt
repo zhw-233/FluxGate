@@ -97,7 +97,7 @@ include(CTest)
 if(BUILD_TESTING)
   find_package(GTest REQUIRED)
   include(GoogleTest)
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
 
   add_executable(
     fluxgate_tests
@@ -119,6 +119,7 @@ if(BUILD_TESTING)
   gtest_discover_tests(
     fluxgate_tests
     DISCOVERY_MODE PRE_TEST
+    PROPERTIES TIMEOUT 30
   )
 
   add_test(

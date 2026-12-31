@@ -10,6 +10,7 @@ import argparse
 import asyncio
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
+import gzip
 import json
 import os
 from pathlib import Path
@@ -566,6 +567,64 @@ class StreamingProxyTests(WireCase):
             with self.subTest(host=host):
                 raw = request(self.port, chat_body(), headers={"Host": host})
                 self.stream_events(await exchange(self.port, raw))
+
+    async def test_http10_rejected_and_upstream_http10_chunked_rejected(self):
+        await self.start_proxy()
+        post_10 = b"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: 2\r\n\r\n{}"
+        resp_post = await exchange(self.port, post_10)
+        self.assertEqual(self.assert_json(resp_post, 505)["error"]["type"], "invalid_request_error")
+        get_10 = b"GET /healthz HTTP/1.0\r\n\r\n"
+        self.assert_json(await exchange(self.port, get_10), 505)
+        head_10 = b"HEAD /v1/chat/completions HTTP/1.0\r\n\r\n"
+        async with connection(self.port, head_10) as reader:
+            status, _ = await asyncio.wait_for(read_head(reader), 2)
+            self.assertEqual(status, 505)
+            await asyncio.wait_for(require_eof(reader), 2)
+        self.assertFalse(self.mock.requests)
+
+        # Upstream HTTP/1.0 carrying Transfer-Encoding: chunked is prohibited (RFC 9112 §6.1).
+        await self.start_raw_proxy()
+        bad_upstream = (
+            b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n9\r\ndata: x\n\n\r\n0\r\n\r\n"
+        )
+        async with self.raw_chat(bad_upstream) as (reader, _):
+            resp = await asyncio.wait_for(read_response(reader), 2)
+            self.assertEqual(self.assert_json(resp, 502)["error"]["type"], "gateway_error")
+
+    async def test_request_content_encoding(self):
+        await self.start_proxy()
+        compressed = gzip.compress(chat_body())
+        gzip_req = request(self.port, compressed, headers={"Content-Encoding": "gzip"})
+        resp = await exchange(self.port, gzip_req)
+        self.assertEqual(self.assert_json(resp, 415)["error"]["type"], "invalid_request_error")
+        self.assertFalse(self.mock.requests)
+
+        plain = chat_body()
+        id_req = request(self.port, plain, headers={"Content-Encoding": " IDENTITY "})
+        self.stream_events(await exchange(self.port, id_req))
+        recorded, = self.mock.requests
+        self.assertEqual(recorded.body, plain)
+
+    async def test_upstream_405_preserves_allow(self):
+        await self.start_raw_proxy()
+        wire_keep = (
+            b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, POST\r\n"
+            b"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        async with self.raw_chat(wire_keep) as (reader, _):
+            resp = await asyncio.wait_for(read_response(reader), 2)
+            self.assert_relay(resp, 405, b"{}")
+            self.assertEqual(resp.headers["allow"], "GET, POST")
+
+        wire_hop = (
+            b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close, Allow\r\n"
+            b"Allow: GET, POST\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        async with self.raw_chat(wire_hop) as (reader, _):
+            resp = await asyncio.wait_for(read_response(reader), 2)
+            self.assert_relay(resp, 405, b"{}")
+            self.assertNotIn("allow", resp.headers)
 
     async def test_connection_fields(self):
         await self.start_proxy()

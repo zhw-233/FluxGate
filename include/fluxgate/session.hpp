@@ -38,6 +38,9 @@ class Session : public std::enable_shared_from_this<Session> {
   [[nodiscard]] bool closed() const noexcept {
     return closed_;
   }
+  [[nodiscard]] std::size_t pending_outbound_bytes() const noexcept {
+    return pending_outbound_ ? pending_outbound_->body().size() : 0;
+  }
 
  private:
   enum class State {
@@ -60,7 +63,7 @@ class Session : public std::enable_shared_from_this<Session> {
   using Response = boost::beast::http::response<boost::beast::http::string_body>;
 
   boost::asio::awaitable<void> handle_request();
-  boost::asio::awaitable<void> send_upstream(Request outbound);
+  boost::asio::awaitable<void> send_upstream();
   boost::asio::awaitable<void> read_response();
   boost::asio::awaitable<void> relay(ResponseParser& parser);
   boost::asio::awaitable<void> stream(ResponseParser& parser);
@@ -103,9 +106,11 @@ class Session : public std::enable_shared_from_this<Session> {
   PhaseTimer timer_;
   PhaseTimer::Clock::time_point first_response_deadline_;
   ResponseClaim response_claim_;
+  std::optional<Request> pending_outbound_;
   boost::beast::flat_buffer upstream_buf_;
   State state_ = State::Accepted;
   bool head_request_ = false;
+  bool writing_upstream_ = false;
   bool disconnect_watch_active_ = false;
   bool closed_ = false;
 };

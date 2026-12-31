@@ -1202,6 +1202,37 @@ class LifecycleBackpressureTests(BaseWireCase):
         self.assertEqual(stats["close_reasons"]["rate_limited"], 2)
         self.assertEqual(stats["close_reasons"]["request_rejected"], 5)
 
+    async def test_chunked_trailers_cannot_alter_admission_identity_or_forwarded_auth(self):
+        # P2-4 regression (Boost 1.83 vs 1.92 trailer-merge protection):
+        # Header Authorization must be snapshotted before chunked trailers are parsed.
+        await self.start_proxy("--rpm-limit", "6", "--rpm-burst", "1", "--max-in-flight", "8")
+        body = chat_body("basic")
+        chunked_with_auth_trailers = (
+            f"POST {CHAT} HTTP/1.1\r\n"
+            f"Host: {HOST}:{self.port}\r\n"
+            "Content-Type: application/json\r\n"
+            "Authorization: Bearer hdr-key\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n"
+            f"{len(body):x}\r\n"
+        ).encode("ascii") + body + (
+            b"\r\n0\r\n"
+            b"Authorization: Bearer trailer-key\r\n"
+            b"Connection: authorization\r\n\r\n"
+        )
+        self.stream_events(await exchange(self.port, chunked_with_auth_trailers))
+        self.assertEqual(len(self.mock.requests), 1)
+        self.assertEqual(self.mock.requests[0].headers.get("authorization"), "Bearer hdr-key")
+
+        # hdr-key's single burst token is now spent -> immediate 2nd hdr-key gets 429!
+        second_hdr = await self.chat("basic", headers={"Authorization": "Bearer hdr-key"})
+        self.assertEqual(self.assert_json(second_hdr, 429)["error"]["code"], "rpm_limit_exceeded")
+        self.assertEqual(len(self.mock.requests), 1)
+
+        # trailer-key was NOT charged -> succeeds cleanly!
+        self.stream_events(await self.chat("basic", headers={"Authorization": "Bearer trailer-key"}))
+        self.assertEqual(len(self.mock.requests), 2)
+
     async def test_admission_max_in_flight_and_rpm_non_consumption(self):
         await self.start_proxy(
             "--max-in-flight", "2", "--max-in-flight-per-key", "1", "--rpm-limit", "6", "--rpm-burst", "2"
@@ -1335,9 +1366,11 @@ class LifecycleBackpressureTests(BaseWireCase):
 
         # 4. Local 429 max_in_flight exceeded (open 4 locksteps concurrently + 3 overflow)
         lock_gates = [uuid.uuid4().hex for _ in range(max_in_flight)]
+        lock_writers = []
 
         async def open_lockstep(i, gid):
             r, w = await asyncio.wait_for(asyncio.open_connection(HOST, self.port), 2)
+            lock_writers.append(w)
             w.write(
                 request(
                     self.port,
@@ -1351,9 +1384,10 @@ class LifecycleBackpressureTests(BaseWireCase):
             gen = int(re.fullmatch(r"chatcmpl-lockstep-g([0-9]+)-0", event_json(c)["id"])[1])
             return gid, gen, r, w
 
-        opened = []
+        open_tasks = []
         try:
-            opened = await asyncio.gather(*(open_lockstep(i, g) for i, g in enumerate(lock_gates)))
+            open_tasks = [asyncio.create_task(open_lockstep(i, g)) for i, g in enumerate(lock_gates)]
+            opened = await asyncio.gather(*open_tasks)
             await poll_until(self.proxy_stats, lambda s: s["in_flight"] == max_in_flight)
             expected_deltas["normal_completion"] += max_in_flight
 
@@ -1369,7 +1403,12 @@ class LifecycleBackpressureTests(BaseWireCase):
 
             await asyncio.gather(*(finish_lockstep(gid, gen, r) for gid, gen, r, _ in opened))
         finally:
-            for _, _, _, w in opened:
+            for task in open_tasks:
+                if not task.done():
+                    task.cancel()
+            if open_tasks:
+                await asyncio.gather(*open_tasks, return_exceptions=True)
+            for w in lock_writers:
                 w.close()
                 try:
                     await asyncio.wait_for(w.wait_closed(), 1)
