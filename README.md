@@ -19,7 +19,7 @@ FluxGate is designed around four verifiable systems engineering goals in modern 
 
 - Architecture, state machine, invariants, and scope boundaries: [docs/DESIGN.md](docs/DESIGN.md)
 - AI & contributor engineering guardrails: [AGENTS.md](AGENTS.md)
-- Active milestone (Week 1): [specs/001-streaming-proxy/spec.md](specs/001-streaming-proxy/spec.md) & [tasks.md](specs/001-streaming-proxy/tasks.md)
+- Active milestone (Week 2): [specs/002-lifecycle-backpressure/spec.md](specs/002-lifecycle-backpressure/spec.md) & [tasks.md](specs/002-lifecycle-backpressure/tasks.md) (Week 1 archived under [specs/001-streaming-proxy/](specs/001-streaming-proxy/spec.md))
 
 ## Prerequisites
 
