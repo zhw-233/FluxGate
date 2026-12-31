@@ -6,6 +6,7 @@
 #include <boost/beast/http/buffer_body.hpp>
 #include <boost/beast/http/parser.hpp>
 #include <boost/beast/http/string_body.hpp>
+#include <boost/beast/http/verb.hpp>
 #include <memory>
 
 #include "fluxgate/config.hpp"
@@ -49,8 +50,11 @@ class Session : public std::enable_shared_from_this<Session> {
   boost::asio::awaitable<void> read_response();
   boost::asio::awaitable<void> relay(ResponseParser& parser);
   boost::asio::awaitable<void> stream(ResponseParser& parser);
-  boost::asio::awaitable<void> send_json(boost::beast::http::status status);
+  boost::asio::awaitable<void> send_json(
+      boost::beast::http::status status,
+      boost::beast::http::verb allow = boost::beast::http::verb::unknown);
   boost::asio::awaitable<void> send_buffered(Response& response, CloseReason reason);
+  [[nodiscard]] bool advance_state(State next) noexcept;
   void close_once(CloseReason reason) noexcept;
 
   const Config config_;
@@ -59,6 +63,7 @@ class Session : public std::enable_shared_from_this<Session> {
   boost::asio::ip::tcp::resolver resolver_;
   boost::beast::flat_buffer upstream_buf_;
   State state_ = State::Accepted;
+  bool head_request_ = false;
   bool closed_ = false;
   CloseReason close_reason_ = CloseReason::NormalCompletion;
 };

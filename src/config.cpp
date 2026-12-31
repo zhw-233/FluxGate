@@ -3,12 +3,18 @@
 #include <algorithm>
 #include <boost/asio/ip/address.hpp>
 #include <charconv>
+#include <iterator>
 #include <limits>
 #include <ostream>
 #include <stdexcept>
 
 namespace fluxgate {
 namespace {
+
+// Reserve flat_buffer read headroom and Beast's final chunk CRLF allowance.
+constexpr auto max_header_bytes =
+    std::min<std::size_t>(std::numeric_limits<std::size_t>::max() - http_read_size,
+                          std::numeric_limits<std::uint32_t>::max() - 2);
 
 struct Limit {
   std::string_view flag;
@@ -112,7 +118,7 @@ CliOptions parse_cli(std::span<const std::string_view> args) {
       const bool header = limit->member == &Config::max_request_header_bytes ||
                           limit->member == &Config::max_upstream_header_bytes;
       if (!positive_integer(value, bytes) || bytes > std::string{}.max_size() ||
-          (header && bytes > std::numeric_limits<std::uint32_t>::max())) {
+          (header && bytes > max_header_bytes)) {
         throw std::invalid_argument(std::string(flag) + " requires a positive in-range byte count");
       }
     }

@@ -9,6 +9,8 @@
 
 namespace fluxgate {
 
+inline constexpr std::size_t http_read_size = 8192;
+
 struct Config {
   std::string listen_host = "127.0.0.1";
   std::uint16_t listen_port = 8080;

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -30,6 +30,9 @@ CHAT = "/v1/chat/completions"
 SSE_TYPE = "text/event-stream; charset=utf-8"
 MIXED_TYPE = "TEXT/EVENT-STREAM ; charset=utf-8"
 DONE = b"data: [DONE]\n\n"
+SSE_HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+CHUNKED_POST = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n")
 FLUXGATE_BIN = os.environ.get("FLUXGATE_BIN")
 
 
@@ -61,12 +64,22 @@ def request(port, body=None, *, path=CHAT, headers=None, header_bytes=None):
     return raw + b"\r\n" + (body or b"")
 
 
+async def write_fragments(writer, *parts):
+    for part in parts:
+        writer.write(part)
+        await writer.drain()
+        # Give the peer an opportunity to parse each partial chunk delimiter.
+        await asyncio.sleep(0.02)
+
+
 @asynccontextmanager
-async def connection(port, raw):
+async def connection(port, raw, *fragments):
     reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, port), 2)
     try:
         writer.write(raw)
         await asyncio.wait_for(writer.drain(), 2)
+        if fragments:
+            await write_fragments(writer, *fragments)
         yield reader
     finally:
         writer.close()
@@ -173,6 +186,16 @@ def event_json(event):
     return json.loads(event[6:-2].decode("utf-8"))
 
 
+def expected_chunk(model, chunk_id, delta, finish_reason=None):
+    return {
+        "id": chunk_id,
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+
+
 def choice(event):
     return event_json(event)["choices"][0]
 
@@ -255,11 +278,14 @@ class WireCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.control(status_path))["completed"])
 
     def check_fragmented(self, events):
-        self.assertEqual(len(events), 5)
-        self.assertEqual(choice(events[0])["delta"], {"role": "assistant", "content": ""})
-        self.assertEqual(contents(events[1:4]), ["café-αβγ-", "你好世界-", "🚀🎉-done"])
-        self.assertEqual(choice(events[-1])["finish_reason"], "stop")
-        self.assertEqual(choice(events[-1])["delta"], {})
+        model = "mock-fragmented"
+        self.assertEqual([event_json(event) for event in events], [
+            expected_chunk(model, "chatcmpl-frag-0", {"role": "assistant", "content": ""}),
+            expected_chunk(model, "chatcmpl-frag-1", {"content": "café-αβγ-"}),
+            expected_chunk(model, "chatcmpl-frag-2", {"content": "你好世界-"}),
+            expected_chunk(model, "chatcmpl-frag-3", {"content": "🚀🎉-done"}),
+            expected_chunk(model, "chatcmpl-frag-4", {}, "stop"),
+        ])
 
     def check_large(self, response):
         events = self.stream_events(response)
@@ -269,10 +295,10 @@ class WireCase(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(total - len(events[-1]), 9 * 1024 * 1024)
         self.assertGreater(total, 9 * 1024 * 1024)
         for seq, event in enumerate(events):
-            payload = event_json(event)
-            self.assertEqual(payload["id"], f"chatcmpl-large-{seq}")
-            self.assertEqual(payload["choices"][0]["delta"]["content"],
-                             f"seq={seq:06d}:" + "A" * 3936)
+            delta = {"content": f"seq={seq:06d}:" + "A" * 3936}
+            self.assertEqual(event_json(event), expected_chunk(
+                "mock-large_stream", f"chatcmpl-large-{seq}", delta
+            ))
 
     def check_multiline(self, events):
         self.assertEqual(events, [
@@ -291,6 +317,20 @@ class WireHelperTests(WireCase):
     async def direct(self, scenario, **params):
         port = self.mock.port
         return await exchange(port, request(port, chat_body(scenario, **params)))
+
+    def test_stop_proxy_detects_unexpected_exit(self):
+        for code in (0, 1):
+            with self.subTest(code=code), tempfile.TemporaryFile() as out, \
+                    tempfile.TemporaryFile() as err:
+                program = ("import sys; print('early output'); print('diagnostic', file=sys.stderr); "
+                           f"sys.exit({code})")
+                with subprocess.Popen([sys.executable, "-B", "-c", program],
+                                      stdout=out, stderr=err) as process:
+                    process.wait(timeout=3)
+                    with self.assertRaises(AssertionError) as failure:
+                        stop_proxy(process, out, err)
+                    for detail in (f"returncode={code}", "early output", "diagnostic"):
+                        self.assertIn(detail, str(failure.exception))
 
     async def test_exact_headers(self):
         for size in (1023, 1024, 1025):
@@ -369,14 +409,28 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(result.returncode, expected, result)
 
 
-def stop_proxy(process):
-    if process.poll() is None:
+def proxy_output(stdout, stderr):
+    stdout.seek(0)
+    stderr.seek(0)
+    return (f"stdout: {stdout.read().decode(errors='replace')}\n"
+            f"stderr: {stderr.read().decode(errors='replace')}")
+
+
+def stop_proxy(process, stdout, stderr, *, check=True):
+    problem = None
+    if process.poll() is not None:
+        problem = "exited before teardown"
+    else:
         process.terminate()
         try:
             process.wait(timeout=1)
         except subprocess.TimeoutExpired:
+            problem = "SIGTERM timed out, required SIGKILL"
             process.kill()
-    process.wait()
+    code = process.wait()
+    if check and (problem or code != 0):
+        raise AssertionError(f"FluxGate {problem or 'failed during shutdown'} (returncode={code})\n"
+                             f"{proxy_output(stdout, stderr)}")
 
 
 class StreamingProxyTests(WireCase):
@@ -387,19 +441,30 @@ class StreamingProxyTests(WireCase):
         command = [FLUXGATE_BIN, "--listen", f"{HOST}:{self.port}",
                    "--upstream", upstream or self.mock.address, *flags]
         # Files avoid pipe backpressure even if a failing proxy logs continuously.
-        stdout = tempfile.TemporaryFile()
-        self.addCleanup(stdout.close)
-        stderr = tempfile.TemporaryFile()
-        self.addCleanup(stderr.close)
+        cleanup = ExitStack()
+        self.addCleanup(cleanup.close)
+        stdout = cleanup.enter_context(tempfile.TemporaryFile())
+        stderr = cleanup.enter_context(tempfile.TemporaryFile())
         process = subprocess.Popen(command, stdout=stdout, stderr=stderr)
-        self.addCleanup(stop_proxy, process)
+        try:
+            ready = await self.wait_ready(process)
+        except BaseException:
+            stop_proxy(process, stdout, stderr)
+            raise
+        if not ready:
+            reason = "healthz timeout" if process.poll() is None else f"exit {process.returncode}"
+            stop_proxy(process, stdout, stderr, check=False)
+            self.fail(f"FluxGate startup failed ({reason})\n{proxy_output(stdout, stderr)}")
+        cleanup.callback(stop_proxy, process, stdout, stderr)
+        return cleanup.close
 
+    async def wait_ready(self, process):
         deadline = time.monotonic() + 4
         while process.poll() is None and time.monotonic() < deadline:
             try:
                 response = await exchange(self.port, request(self.port, path="/healthz"), 0.25)
                 if response.status == 200 and process.poll() is None:
-                    return
+                    return True
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
                 pass
             # Wake immediately on process exit, including the Day 0 CLI stub.
@@ -407,13 +472,35 @@ class StreamingProxyTests(WireCase):
                 process.wait(timeout=0.01)
             except subprocess.TimeoutExpired:
                 pass
-        reason = "healthz timeout" if process.poll() is None else f"exit {process.returncode}"
-        stop_proxy(process)
-        stdout.seek(0)
-        stderr.seek(0)
-        self.fail(f"FluxGate startup failed ({reason})\n"
-                  f"stdout: {stdout.read().decode(errors='replace')}\n"
-                  f"stderr: {stderr.read().decode(errors='replace')}")
+        return False
+
+    async def start_raw_proxy(self, *flags):
+        self.connections = asyncio.Queue()
+
+        def accept(reader, writer):
+            self.connections.put_nowait((reader, writer))
+
+        server = await asyncio.start_server(accept, HOST, 0)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        port = server.sockets[0].getsockname()[1]
+        return await self.start_proxy(*flags, upstream=f"{HOST}:{port}")
+
+    @asynccontextmanager
+    async def raw_chat(self, wire):
+        """Control upstream writes and EOF while reading the live downstream socket."""
+        body = chat_body()
+        async with connection(self.port, request(self.port, body)) as downstream:
+            reader, writer = await asyncio.wait_for(self.connections.get(), 2)
+            try:
+                await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+                self.assertEqual(await asyncio.wait_for(reader.readexactly(len(body)), 2), body)
+                writer.write(wire)
+                await writer.drain()
+                yield downstream, writer
+            finally:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), 2)
 
     async def chat(self, scenario="basic", *, timeout=10, **params):
         return await exchange(
@@ -429,7 +516,184 @@ class StreamingProxyTests(WireCase):
                 if status == 200:
                     self.assertEqual(response.headers["content-type"], "application/json")
                     self.assertEqual(value, {"status": "ok"})
+                elif status == 405:
+                    self.assertEqual(response.headers["allow"], "POST")
+        response = await exchange(self.port, request(self.port, b"", path="/healthz"))
+        self.assert_json(response, 405)
+        self.assertEqual(response.headers["allow"], "GET")
         self.assertFalse(self.mock.requests)
+
+    async def test_head_has_no_body(self):
+        await self.start_proxy()
+        for path, allow in (("/healthz", "GET"), (CHAT, "POST"), ("/missing", None)):
+            with self.subTest(path=path):
+                raw = f"HEAD {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode()
+                async with connection(self.port, raw) as reader:
+                    status, headers = await asyncio.wait_for(read_head(reader), 2)
+                    self.assertEqual(status, 405 if allow else 404)
+                    self.assertEqual(headers.get("allow"), allow)
+                    await asyncio.wait_for(require_eof(reader), 2)
+        self.assertFalse(self.mock.requests)
+
+    async def test_http11_host(self):
+        await self.start_proxy()
+        line = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 0\r\n"
+        invalid = [b"", b"Host: one\r\nhOST: two\r\n"]
+        for host in ("", "bad host", "bad\thost", "bad\x01host", "/path", "http://example.com",
+                     "user@host", "host/path", "host:", ":80", "host:12:34", "host:+1",
+                     "host:65536", "host%xx", "::1", "[bad]", "[::1]x", "[::1]:bad"):
+            invalid.append(f"Host: {host}\r\n".encode())
+        for fields in invalid:
+            with self.subTest(fields=fields):
+                response = await exchange(self.port, line + fields + b"\r\n")
+                self.assertIn("error", self.assert_json(response, 400))
+        self.assertFalse(self.mock.requests)
+        for host in ("localhost", "example.com:443", "127.0.0.1:65535", "[::1]", "[::1]:80",
+                     "my_service%2D1.example"):
+            with self.subTest(host=host):
+                raw = request(self.port, chat_body(), headers={"Host": host})
+                self.stream_events(await exchange(self.port, raw))
+
+    async def test_connection_fields(self):
+        await self.start_proxy()
+        raw = request(self.port, chat_body(), headers={
+            "Authorization": "Bearer private", "Accept": "text/event-stream",
+            "Connection": "close, aUThorization", "connection": "Accept,\tContent-Type",
+        })
+        self.stream_events(await exchange(self.port, raw))
+        recorded, = self.mock.requests
+        for field in ("authorization", "accept", "content-type"):
+            self.assertNotIn(field, recorded.headers)
+
+    async def test_fragmented_empty_chunked_request(self):
+        await self.start_proxy()
+        async with connection(self.port, CHUNKED_POST, b"0\r\n", b"\r", b"\n") as reader:
+            self.stream_events(await asyncio.wait_for(read_response(reader), 2))
+        recorded, = self.mock.requests
+        self.assertEqual(recorded.body, b"")
+
+    async def test_request_body_and_trailers(self):
+        await self.start_proxy("--max-request-header-bytes", "65536")
+        body = chat_body().ljust(1024 * 1024, b" ")
+        chunked = CHUNKED_POST + b"100000\r\n" + body + b"\r\n0\r\nX-End: yes\r\n\r\n"
+        for raw in (request(self.port, body), chunked):
+            self.stream_events(await exchange(self.port, raw))
+            self.assertEqual(self.mock.requests[-1].body, body)
+        self.mock.requests.clear()
+        oversized = CHUNKED_POST + b"0\r\nX: " + b"x" * 65534 + b"\r\n\r\n"
+        response = await exchange(self.port, oversized)
+        self.assertIn(response.status, (400, 431))
+        self.assertIn("error", self.assert_json(response, response.status))
+        self.assertFalse(self.mock.requests)
+        health = await exchange(self.port, request(self.port, path="/healthz"))
+        self.assertEqual(self.assert_json(health, 200), {"status": "ok"})
+
+    async def test_invalid_upstream_status(self):
+        await self.start_raw_proxy()
+        final = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        for status, tail in ((b"099", b""), (b"666", b""), (b"101", b""), (b"101", final)):
+            with self.subTest(status=status, tail=tail):
+                head = b"HTTP/1.1 " + status + b" Nope\r\nContent-Length: 0\r\n\r\n"
+                if status == b"101":
+                    head = (b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+                            b"Upgrade: websocket\r\n\r\n")
+                async with self.raw_chat(head + tail) as (reader, _):
+                    # Do not send EOF to rescue a proxy still waiting for a final status.
+                    response = await asyncio.wait_for(read_response(reader), 2)
+                    self.assertIn("error", self.assert_json(response, 502))
+
+    async def test_fragmented_empty_chunked_response(self):
+        await self.start_raw_proxy()
+        async with self.raw_chat(SSE_HEAD + b"Transfer-Encoding: chunked\r\n\r\n") as (reader, peer):
+            await write_fragments(peer, b"0\r\n", b"\r", b"\n")
+            response = await asyncio.wait_for(read_response(reader), 2)
+            self.assertEqual(self.stream_events(response, done=False), [])
+
+    async def test_upstream_trailers(self):
+        await self.start_raw_proxy("--max-upstream-header-bytes", "65536")
+        framing = b"Transfer-Encoding: chunked\r\n\r\n9\r\ndata: x\n\n\r\n0\r\nX: "
+        for size in (3, 65534):
+            with self.subTest(size=size):
+                body = framing + b"x" * size + b"\r\n\r\n"
+                async with self.raw_chat(SSE_HEAD + body) as (reader, _):
+                    response = await asyncio.wait_for(read_response(reader), 2)
+                    frames = self.stream_events(response, complete=size == 3, done=False)
+                    self.assertEqual(frames, [b"data: x\n\n"])
+                async with self.raw_chat(b"HTTP/1.1 500 Error\r\n" + body) as (reader, _):
+                    response = await asyncio.wait_for(read_response(reader), 2)
+                    if size == 3:
+                        self.assertEqual(response.status, 500)
+                        self.assertEqual(response.body, b"data: x\n\n")
+                    else:
+                        self.assert_json(response, 502)
+
+    async def test_shutdown_with_pending_reads(self):
+        shutdown = await self.start_raw_proxy()
+        async with connection(self.port, CHUNKED_POST + b"0\r\n") as partial, \
+                self.raw_chat(b"") as (waiting, _), \
+                self.raw_chat(SSE_HEAD + b"\r\ndata: x\n\n") as (stream, _):
+            self.assert_stream_head(*await asyncio.wait_for(read_head(stream), 2))
+            self.assertEqual(await asyncio.wait_for(read_chunk(stream), 2), b"data: x\n\n")
+            shutdown()
+            for reader in (partial, waiting, stream):
+                await asyncio.wait_for(require_eof(reader), 2)
+
+    async def test_immediate_cr_while_upstream_pauses(self):
+        await self.start_raw_proxy("--max-sse-event-bytes", "10", "--max-read-chunk-bytes", "1")
+        async with self.raw_chat(SSE_HEAD + b"\r\ndata: x\r\r") as (reader, peer):
+            self.assert_stream_head(*await asyncio.wait_for(read_head(reader), 2))
+            self.assertEqual(await asyncio.wait_for(read_chunk(reader), 2), b"data: x\n\n")
+            peer.write_eof()
+            self.assertEqual(await asyncio.wait_for(read_chunk(reader), 2), b"")
+
+    async def test_exact_cap_cr(self):
+        await self.start_raw_proxy("--max-sse-event-bytes", "9", "--max-read-chunk-bytes", "1")
+        for tail in (b"\n", b""):
+            with self.subTest(tail=tail):
+                async with self.raw_chat(SSE_HEAD + b"\r\ndata: x\r\r" + tail) as (reader, peer):
+                    peer.write_eof()
+                    response = await asyncio.wait_for(read_response(reader), 2)
+                    frames = self.stream_events(response, complete=not tail, done=False)
+                    self.assertEqual(frames, [] if tail else [b"data: x\n\n"])
+
+    async def test_upstream_connection_fields(self):
+        await self.start_raw_proxy()
+        wire = (b"HTTP/1.1 429 Too Many Requests\r\nConnection: close, RETRY-after\r\n"
+                b"Connection: WWW-Authenticate, Content-Type\r\nRetry-After: 5\r\n"
+                b"WWW-Authenticate: Bearer\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n")
+        async with self.raw_chat(wire) as (reader, _):
+            response = await asyncio.wait_for(read_response(reader), 2)
+            self.assertEqual(response.status, 429)
+            for field in ("retry-after", "www-authenticate", "content-type"):
+                self.assertNotIn(field, response.headers)
+
+    async def test_bodyless_upstream_response(self):
+        await self.start_raw_proxy()
+        for code, length in ((204, None), (304, None), (304, "123456")):
+            with self.subTest(code=code, length=length):
+                wire = f"HTTP/1.1 {code} Empty\r\n".encode()
+                if length:
+                    wire += f"Content-Length: {length}\r\n".encode()
+                async with self.raw_chat(wire + b"\r\n") as (reader, _):
+                    status, headers = await asyncio.wait_for(read_head(reader), 2)
+                    self.assertEqual(status, code)
+                    self.assertEqual(headers.get("content-length"), length)
+                    self.assertNotIn("transfer-encoding", headers)
+                    await asyncio.wait_for(require_eof(reader), 2)
+
+    async def test_close_delimited_error_limit(self):
+        await self.start_raw_proxy("--max-error-body-bytes", "1024", "--max-read-chunk-bytes", "7")
+        for size in (1023, 1024, 1025):
+            with self.subTest(size=size):
+                body = b"x" * size
+                wire = b"HTTP/1.1 500 Error\r\nContent-Type: text/plain\r\n\r\n" + body
+                async with self.raw_chat(wire) as (reader, peer):
+                    peer.write_eof()
+                    response = await asyncio.wait_for(read_response(reader), 2)
+                    if size <= 1024:
+                        self.assert_relay(response, 500, body, "text/plain")
+                    else:
+                        self.assert_json(response, 502)
 
     async def test_upstream_request(self):
         await self.start_proxy()

@@ -97,6 +97,11 @@ TEST(ConfigTest, RejectsInvalidHostsAndPorts) {
 
 TEST(ConfigTest, RejectsZeroNonDecimalAndOverflowingLimits) {
   for (auto flag : {"--max-request-header-bytes", "--max-upstream-header-bytes"}) {
+    if constexpr (sizeof(std::size_t) > 4) {
+      EXPECT_NO_THROW(parse({flag, "4294967293"}));
+    }
+    EXPECT_THROW(parse({flag, "4294967294"}), std::invalid_argument);
+    EXPECT_THROW(parse({flag, "4294967295"}), std::invalid_argument);
     EXPECT_THROW(parse({flag, "4294967296"}), std::invalid_argument);
   }
   for (auto flag :
