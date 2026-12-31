@@ -255,19 +255,48 @@ class DelayedResolver final : public EndpointResolver {
 class SessionTest : public testing::Test {
  protected:
   using tcp = asio::ip::tcp;
+  asio::io_context client_io{1};
+  asio::io_context resume{1};
   asio::io_context io{1};
-  tcp::socket client{io};
+  tcp::socket client{client_io};
   Config config;
   std::shared_ptr<AdmissionController> admission;
   std::shared_ptr<GatewayStats> stats = std::make_shared<GatewayStats>();
   std::weak_ptr<Session> lifetime;
+  bool dual_context = false;
   int closed = 0;
   bool finished = false;
 
+  ~SessionTest() override {
+    // Dual-context tests share an awaitable_thread across io and resume and
+    // capture only `this`. Drain both contexts while both are alive so early
+    // ASSERT_* exits cannot unwind into a destroyed executor.
+    if (!dual_context) {
+      return;
+    }
+    if (const auto live = lifetime.lock()) {
+      live->stop();
+    }
+    boost::system::error_code ignored;
+    client.close(ignored);
+    for (int i = 0; i < 32; ++i) {
+      io.restart();
+      resume.restart();
+      if (io.poll() + resume.poll() == 0) {
+        break;
+      }
+    }
+  }
+
   void start(std::string_view input, std::shared_ptr<EndpointResolver> resolver = {},
-             asio::io_context* resume = nullptr) {
+             asio::io_context* resume_ctx = nullptr) {
+    if (resume_ctx != nullptr) {
+      dual_context = true;
+    }
     tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
     client.connect(listener.local_endpoint());
+    // Disable Nagle so multi-step 1-byte writes do not hit Linux's 40ms delayed-ACK stall.
+    client.set_option(tcp::no_delay(true));
     auto socket = listener.accept();
     if (!input.empty()) {
       asio::write(client, asio::buffer(input));
@@ -277,7 +306,7 @@ class SessionTest : public testing::Test {
         std::make_shared<Session>(std::move(socket), config, admission, stats, std::move(resolver),
                                   [this](const auto&) { ++closed; });
     lifetime = session;
-    asio::co_spawn(resume ? *resume : io, session->run(),
+    asio::co_spawn(resume_ctx ? *resume_ctx : io, session->run(),
                    [this, session](std::exception_ptr error) {
                      EXPECT_FALSE(error);
                      finished = true;
@@ -455,7 +484,6 @@ TEST_F(SessionTest, SilentTimeoutSendsJsonWithoutAdmission) {
 TEST_F(SessionTest, QueuedPostCannotAdmitWhileTimeoutOwnsResponse) {
   // Drive both contexts on one thread. Hold the read continuation until the
   // timeout has claimed the socket but before dispatching its write completion.
-  asio::io_context resume{1};
   config.request_read_timeout_ms = 100;
   start({}, {}, &resume);
   ASSERT_EQ(resume.run_one_for(2s), 1U);
@@ -484,25 +512,48 @@ TEST_F(SessionTest, FourByteHeadTimeoutSendsBodyWhileFragmentedFiveByteSuppresse
 
   // Fragment "HEAD " one byte at a time across 5 separate synchronized reads, then stall.
   io.restart();
-  asio::io_context resume{1};
-  client = tcp::socket(io);
+  resume.restart();
+  client = tcp::socket(client_io);
   closed = 0;
   finished = false;
-  config.request_read_timeout_ms = 100;
+  config.request_read_timeout_ms = 250;
   start({}, {}, &resume);
+  ASSERT_EQ(resume.run_one_for(2s), 1U);  // Session issues 1st async_read_some on io.
   for (const char ch : std::string_view("HEAD ")) {
-    ASSERT_EQ(resume.run_one_for(2s), 1U);  // Session issues async_read_some on io.
     asio::write(client, asio::buffer(&ch, 1));
-    ASSERT_EQ(io.run_one_for(2s), 1U);  // 1-byte read completes and posts continuation to resume.
+    const auto step_deadline = std::chrono::steady_clock::now() + 2s;
+    std::size_t resumed = 0;
+    // Loop until resume advances so zero-work reactor descriptor entries cannot skip a read.
+    while (resumed == 0 && std::chrono::steady_clock::now() < step_deadline) {
+      ASSERT_GT(io.run_one_until(step_deadline), 0U);
+      if (resume.stopped()) {
+        resume.restart();
+      }
+      resumed = resume.poll_one();
+    }
+    ASSERT_EQ(resumed, 1U);  // 1-byte read completed on io and Session resumed for the next byte.
+    ASSERT_FALSE(finished);
+    ASSERT_EQ(closed, 0);
   }
-  ASSERT_EQ(resume.run_one_for(2s), 1U);  // Session records head_request_ and awaits next byte.
   // Allow RequestRead timeout to fire on io and finish writing bodyless 408.
   const auto head_deadline = std::chrono::steady_clock::now() + 2s;
   while ((!finished || closed == 0) && std::chrono::steady_clock::now() < head_deadline) {
+    if (resume.stopped()) {
+      resume.restart();
+    }
     resume.poll();
+    if (io.stopped()) {
+      io.restart();
+    }
     io.run_one_for(50ms);
   }
+  if (resume.stopped()) {
+    resume.restart();
+  }
   resume.poll();
+  if (io.stopped()) {
+    io.restart();
+  }
   io.poll();
   check_response(http::status::request_timeout, {});
   EXPECT_EQ(stats->to_json(*admission).at("close_reasons").at("request_read_timeout"), 2);
@@ -510,11 +561,12 @@ TEST_F(SessionTest, FourByteHeadTimeoutSendsBodyWhileFragmentedFiveByteSuppresse
 
 TEST_F(SessionTest, BufferedWriteErrorOverridesRateLimitCloseReasonButKeepsRejectionCount) {
   // Pause between reading the request and sending the 429 so client RST is deterministic.
-  asio::io_context resume{1};
+  dual_context = true;
   config.rpm_limit = 1;
   config.rpm_burst = 1;
   tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
   client.connect(listener.local_endpoint());
+  client.set_option(tcp::no_delay(true));
   auto server_socket = listener.accept();
   const int server_fd = server_socket.native_handle();
   admission = std::make_shared<AdmissionController>(config);
@@ -847,6 +899,26 @@ TEST(LifecycleTest, SuccessfulReadQueuedBefore408CannotAdmitOrClaimAnotherRespon
   ResponseClaim response;
   bool read_success = false;
   int replies = 0;
+  struct ContextDrainGuard {
+    asio::io_context& io;
+    asio::io_context& resume;
+    asio::local::stream_protocol::socket& downstream;
+    asio::local::stream_protocol::socket& client;
+    PhaseTimer& timer;
+    ~ContextDrainGuard() {
+      timer.disarm();
+      boost::system::error_code ignored;
+      downstream.close(ignored);
+      client.close(ignored);
+      for (int i = 0; i < 32; ++i) {
+        io.restart();
+        resume.restart();
+        if (io.poll() + resume.poll() == 0) {
+          break;
+        }
+      }
+    }
+  } drain_guard{io, resume, downstream, client, timer};
   asio::co_spawn(
       resume,
       [&]() -> asio::awaitable<void> {
