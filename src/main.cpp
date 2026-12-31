@@ -1,31 +1,45 @@
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/signal_set.hpp>
+#include <csignal>
 #include <iostream>
+#include <stdexcept>
 #include <string_view>
+#include <utility>
+#include <vector>
 
+#include "fluxgate/config.hpp"
+#include "fluxgate/server.hpp"
 #include "fluxgate/version.hpp"
 
 int main(int argc, char* argv[]) {
-  if (argc == 1) {
-    std::cerr << "FluxGate proxy server is scheduled for Week 1 (see specs/001-streaming-proxy/).\n"
-              << "Run `fluxgate --help` or `fluxgate --version`.\n";
-    return 0;
-  }
-
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg{argv[i]};
-    if (arg == "--version" || arg == "-v") {
+  try {
+    const std::vector<std::string_view> args(argv + 1, argv + argc);
+    auto options = fluxgate::parse_cli(args);
+    if (options.action == fluxgate::CliAction::Version) {
       std::cout << "fluxgate " << fluxgate::version() << '\n';
       return 0;
     }
-    if (arg == "--help" || arg == "-h") {
-      std::cout << "Usage: fluxgate [--version] [--help]\n"
-                << "FluxGate C++20 LLM Streaming Gateway (Day 0 bootstrap).\n";
+    if (options.action == fluxgate::CliAction::Help) {
+      fluxgate::print_usage(std::cout);
       return 0;
     }
 
-    std::cerr << "fluxgate: unknown option: " << arg << '\n'
-              << "Usage: fluxgate [--version] [--help]\n";
+    boost::asio::io_context context{1};
+    fluxgate::Server server(context, std::move(options.config));
+    boost::asio::signal_set signals(context, SIGINT, SIGTERM);
+    signals.async_wait([&server](boost::system::error_code ec, int) {
+      if (!ec) {
+        server.stop();
+      }
+    });
+    server.start();
+    context.run();
+    return 0;
+  } catch (const std::invalid_argument& e) {
+    std::cerr << "fluxgate: " << e.what() << '\n';
     return 2;
+  } catch (const std::exception& e) {
+    std::cerr << "fluxgate: " << e.what() << '\n';
+    return 1;
   }
-
-  return 0;
 }
