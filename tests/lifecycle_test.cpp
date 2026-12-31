@@ -78,12 +78,15 @@ std::size_t independent_open_fd_count() {
   int limit = 4096;
 #if defined(__linux__)
   // Linux guarantees every open descriptor index is strictly less than FDSize.
-  std::ifstream status("/proc/self/status");
-  std::string line;
-  while (std::getline(status, line)) {
-    if (line.starts_with("FDSize:")) {
-      limit = std::stoi(line.substr(7));
-      break;
+  // Scope the status stream so its descriptor closes before scanning open FDs.
+  {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+      if (line.starts_with("FDSize:")) {
+        limit = std::stoi(line.substr(7));
+        break;
+      }
     }
   }
 #else

@@ -4,7 +4,9 @@
 
 **C++20 LLM Streaming Gateway & Cross-Event Text Redaction**
 
-> **Project Status — Week 1 Complete (`001-streaming-proxy`)**: Single-threaded C++20 `Boost.Asio`/`Boost.Beast` HTTP/1.1 + SSE streaming proxy (`POST /v1/chat/completions`, `GET /healthz`), bounded WHATWG `SseFramer`, independent `RawHeaderBudget`, all 6 CLI size limits, deterministic zero-dependency Python raw-TCP Mock upstream, and CTest-integrated E2E + ASan/UBSan + OpenAI Python SDK verification are complete. Timeouts, client disconnect cancellation, admission control, and AC redaction are scheduled for Weeks 2–3 below.
+> **Project Status — Week 2 Complete (`002-lifecycle-backpressure`)**: Hardened single-threaded C++20 `Boost.Asio`/`Boost.Beast` HTTP/1.1 + SSE streaming proxy (`POST /v1/chat/completions`, `GET /healthz`, `GET /stats`) with exclusive `ResponseClaim` ownership, generation-guarded `RequestRead` / cumulative `FirstResponse` / `StreamIdle` / `DownstreamWrite` timeouts, nonblocking 1-byte `MSG_PEEK` client disconnect cancellation, per-API-key checked-integer RPM token bucket (O(1) bounded LRU) + global/per-key max in-flight admission control, idempotent `close_once()` teardown, deterministic fault-injection Mock upstream, and full Debug + ASan/UBSan + OpenAI SDK verification. Cross-event AC redaction and 4-group benchmarks are scheduled for Week 3 below.
+>
+> *Operational bounds*: `rpm_limit` and effective `rpm_burst` are validated against exact `60e9`-scaled `uint64_t` token capacity (`rpm_limit <= UINT64_MAX / 1e9`, `effective_burst <= UINT64_MAX / 60e9`); on `FirstResponse` timeout or shutdown, sockets, `active_connections`, and `in_flight` slots are released immediately upon `close_once()`, while any OS-blocked `getaddrinfo()` DNS resolution thread finishes asynchronously and discards its late result cleanly.
 
 ## Planned Core Capabilities
 
@@ -64,5 +66,5 @@ ctest --preset release
 
 - **Day 0 (Done)**: Repository skeleton, `DESIGN.md`, Week 1 spec, Homebrew/Ubuntu CMake presets, ASan/UBSan CI, toolchain smoke tests.
 - **Week 1 (`001-streaming-proxy`, Done)**: Single-threaded `io_context` HTTP/1.1 SSE streaming proxy, hard size limits, Python Mock upstream with lockstep delivery & random TCP fragmentation tests, OpenAI Python SDK verification.
-- **Week 2 (`002-lifecycle-backpressure`)**: Hardened request state machine, first-response / stream-idle / downstream-write timeouts with generation guards, client disconnect detection, idempotent cleanup, RPM + max in-flight admission control, automated fault injection suite.
+- **Week 2 (`002-lifecycle-backpressure`, Done)**: Hardened request state machine, `GET /stats` diagnostics, generation-guarded request-read / cumulative first-response / stream-idle / downstream-write timeouts, nonblocking 1-byte `MSG_PEEK` client disconnect detection, idempotent cleanup, checked-integer RPM + global/per-key max in-flight admission control, and automated fault-injection + FD recovery suite.
 - **Week 3 (`003-ac-redaction-bench`)**: Cross-event AC redaction on JSON-unescaped `delta.content`, fixed vs state-aware holdback experiment, Python full-text differential testing, 4-group self-controlled benchmark report, Linux ASan/UBSan CI.

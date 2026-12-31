@@ -4,7 +4,9 @@
 
 **C++20 大模型流式接入网关与跨事件文本脱敏**
 
-> **当前项目状态 — 第 1 周已完成（`001-streaming-proxy`）**：已完成单线程 C++20 `Boost.Asio`/`Boost.Beast` HTTP/1.1 + SSE 流式代理（`POST /v1/chat/completions`、`GET /healthz`）、有界 WHATWG `SseFramer`、独立 `RawHeaderBudget`、6 项 CLI 硬大小限制、零依赖 Python 原始 TCP Mock 上游，以及接入 CTest 的 E2E / ASan+UBSan / OpenAI Python SDK 验证。超时控制、客户端断连取消、准入控制与流式 AC 脱敏按第 2~3 周路线推进。
+> **当前项目状态 — 第 2 周已完成（`002-lifecycle-backpressure`）**：已完成加固版单线程 C++20 `Boost.Asio`/`Boost.Beast` HTTP/1.1 + SSE 流式网关（`POST /v1/chat/completions`、`GET /healthz`、`GET /stats`），具备排他性 `ResponseClaim` 单一响应所有权、带代际校验的四阶段超时（`RequestRead` / 累计 `FirstResponse` / `StreamIdle` / `DownstreamWrite`）、非阻塞 1 字节 `MSG_PEEK` 客户端断连级联取消、基于防溢出整数缩放的每 API Key RPM 令牌桶（O(1) 有界 LRU）+ 全局/单 Key 最大在途流准入控制、幂等 `close_once()` 资源回收、确定性故障注入 Mock 上游，以及全量 Debug + ASan/UBSan + OpenAI SDK 自动化验证。跨事件 AC 文本脱敏与 4 组自对照基准测试按第 3 周路线推进。
+>
+> *运行边界说明*：`rpm_limit` 与有效 `rpm_burst` 在启动时按精确 `60e9` 整数缩放容量校验上限（`rpm_limit <= UINT64_MAX / 1e9`、`effective_burst <= UINT64_MAX / 60e9`）；当触发 `FirstResponse` 超时或关机时，两端套接字、`active_connections` 与 `in_flight` 槽位均在 `close_once()` 中立即释放，而阻塞在操作系统 `getaddrinfo()` 中的 DNS 解析线程会异步结束并安全丢弃迟到结果。
 
 ## 规划核心能力
 
@@ -64,5 +66,5 @@ ctest --preset release
 
 - **Day 0（已完成）**：仓库初始化、`DESIGN.md`、第 1 周规格、Homebrew/Ubuntu CMake 预设、ASan/UBSan CI、工具链冒烟测试。
 - **第 1 周（`001-streaming-proxy`，已完成）**：单线程 `io_context` HTTP/1.1 SSE 流式代理、6 项硬大小限制、Python Mock 上游（步进握手流式证明与随机拆包）、OpenAI Python SDK 兼容验证。
-- **第 2 周（`002-lifecycle-backpressure`）**：加固请求状态机、带代际校验的首响应/流空闲/下游写超时、客户端断连探测、幂等资源回收、RPM + 最大在途流准入控制、自动化故障注入套件。
+- **第 2 周（`002-lifecycle-backpressure`，已完成）**：加固请求状态机、`GET /stats` 诊断端点、带代际校验的请求读/累计首响应/流空闲/下游写超时、非阻塞 1 字节 `MSG_PEEK` 客户端断连探测、幂等资源回收、精确整数 RPM + 全局/单 Key 最大在途流准入控制，以及自动化故障注入与 FD 基线恢复验证套件。
 - **第 3 周（`003-ac-redaction-bench`）**：JSON 反转义后跨事件 AC 脱敏、固定 vs 状态感知滞留对比实验、Python 全量参考模型随机切分差分测试、4 组自对照压测报告、Linux ASan/UBSan CI。
