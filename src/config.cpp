@@ -16,9 +16,11 @@ constexpr auto max_header_bytes =
     std::min<std::size_t>(std::numeric_limits<std::size_t>::max() - http_read_size,
                           std::numeric_limits<std::uint32_t>::max() - 2);
 
+using LimitMember = std::size_t Config::*;
+
 struct Limit {
   std::string_view flag;
-  std::size_t Config::* member;
+  LimitMember member;
 };
 
 constexpr Limit limits[] = {
