@@ -38,7 +38,7 @@ python3 -B -m unittest discover -v -s tools/mock_upstream -p "test_*.py"
 
 | Scenario | Description & Key Parameters (Header / `body.mock` key) |
 |---|---|
-| `basic` (default) | Standard OpenAI-compatible SSE stream (`role`, content deltas, `finish_reason: "stop"`, `data: [DONE]`, clean `0\r\n\r\n`). |
+| `basic` (default) | Standard OpenAI-compatible SSE stream (`role`, content deltas, `finish_reason: "stop"`, `data: [DONE]`, clean `0\r\n\r\n`; optional `content_type` override). |
 | `lockstep` | Exclusive-ownership gate per `X-Mock-Lockstep-Id` / `lockstep_id` (concurrent duplicate returns `409 Conflict`). Flushes event `k` (`TCP_NODELAY`) and blocks until `seq=k` is acked (`events`, `step_timeout_ms`) or peer disconnects. Aborts without `0\r\n\r\n` or `[DONE]` on timeout/disconnect. |
 | `fragmented` | Deterministically forces splits across HTTP headers, chunk size lines, 2/3/4-byte UTF-8, and `\r\n\r\n` / `\n\n` / `\r\r` delimiters in both HTTP chunking and `1..7` byte wire writes (`seed`, `min_chunk`, `max_chunk`, `delay_ms`). |
 | `large_stream` | Streams valid small SSE events exceeding `total_bytes` (default `9 MiB` > Beast's 8 MiB default limit; `event_payload_bytes`). |

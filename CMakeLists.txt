@@ -120,4 +120,12 @@ if(BUILD_TESTING)
       -p "test_*.py"
   )
   set_tests_properties(mock_upstream_self_test PROPERTIES TIMEOUT 60)
+
+  add_test(
+    NAME e2e_streaming_proxy
+    COMMAND
+      Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/test_streaming_proxy.py"
+      --fluxgate-bin "$<TARGET_FILE:fluxgate>"
+  )
+  set_tests_properties(e2e_streaming_proxy PROPERTIES TIMEOUT 120)
 endif()

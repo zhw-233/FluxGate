@@ -1330,7 +1330,8 @@ class MockUpstreamServer:
         scenario, model, inferred_status, params = self._resolve_request_context(req)
 
         if scenario in {"basic", "openai"}:
-            await self._scenario_basic(channel, model)
+            content_type = params.get_str("x-mock-content-type", "content_type")
+            await self._scenario_basic(channel, model, content_type)
         elif scenario == "lockstep":
             await self._scenario_lockstep(reader, channel, model, params)
         elif scenario == "fragmented":
@@ -1370,18 +1371,23 @@ class MockUpstreamServer:
             )
 
     @staticmethod
-    def _sse_chunked_headers() -> bytes:
+    def _sse_chunked_headers(content_type: str | None = None) -> bytes:
+        media_type = content_type or "text/event-stream; charset=utf-8"
+        if not media_type.isascii() or not media_type.isprintable():
+            raise ValueError("invalid content_type")
         return (
-            b"HTTP/1.1 200 OK\r\n"
-            b"Content-Type: text/event-stream; charset=utf-8\r\n"
-            b"Cache-Control: no-cache\r\n"
-            b"Connection: close\r\n"
-            b"Transfer-Encoding: chunked\r\n"
-            b"\r\n"
-        )
+            "HTTP/1.1 200 OK\r\n"
+            f"Content-Type: {media_type}\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Connection: close\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n"
+        ).encode("ascii")
 
-    async def _scenario_basic(self, channel: ResponseChannel, model: str) -> None:
-        channel.write(self._sse_chunked_headers())
+    async def _scenario_basic(
+            self, channel: ResponseChannel, model: str, content_type: str | None = None
+    ) -> None:
+        channel.write(self._sse_chunked_headers(content_type))
         await channel.drain()
 
         chunks = [
