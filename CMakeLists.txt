@@ -59,11 +59,14 @@ endif()
 
 add_library(
   fluxgate_core STATIC
+  src/admission.cpp
   src/config.cpp
   src/header_budget.cpp
+  src/lifecycle.cpp
   src/server.cpp
   src/session.cpp
   src/sse_framer.cpp
+  src/stats.cpp
   src/version.cpp
 )
 target_include_directories(
@@ -98,8 +101,10 @@ if(BUILD_TESTING)
 
   add_executable(
     fluxgate_tests
+    tests/admission_test.cpp
     tests/config_test.cpp
     tests/header_budget_test.cpp
+    tests/lifecycle_test.cpp
     tests/smoke_test.cpp
     tests/sse_framer_test.cpp
   )

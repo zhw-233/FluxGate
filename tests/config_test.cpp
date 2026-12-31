@@ -49,6 +49,34 @@ TEST(ConfigTest, OverridesEndpointsAndAllSixLimits) {
   EXPECT_EQ(config.max_sse_event_bytes, 6U);
 }
 
+TEST(ConfigTest, WeekTwoDefaultsAndOverrides) {
+  const auto defaults = parse({}).config;
+  EXPECT_EQ(defaults.request_read_timeout_ms, 10000U);
+  EXPECT_EQ(defaults.first_response_timeout_ms, 30000U);
+  EXPECT_EQ(defaults.stream_idle_timeout_ms, 15000U);
+  EXPECT_EQ(defaults.downstream_write_timeout_ms, 10000U);
+  EXPECT_EQ(defaults.max_in_flight, 64U);
+  EXPECT_EQ(defaults.max_in_flight_per_key, 0U);
+  EXPECT_EQ(defaults.rpm_limit, 0U);
+  EXPECT_EQ(defaults.rpm_burst, 0U);
+  EXPECT_EQ(defaults.max_tracked_api_keys, 4096U);
+
+  const auto config = parse({"--request-read-timeout-ms", "1", "--first-response-timeout-ms", "2",
+                             "--stream-idle-timeout-ms", "3", "--downstream-write-timeout-ms", "4",
+                             "--max-in-flight", "5", "--max-in-flight-per-key", "6", "--rpm-burst",
+                             "7", "--rpm-limit", "8", "--max-tracked-api-keys", "9"})
+                          .config;
+  EXPECT_EQ(config.request_read_timeout_ms, 1U);
+  EXPECT_EQ(config.first_response_timeout_ms, 2U);
+  EXPECT_EQ(config.stream_idle_timeout_ms, 3U);
+  EXPECT_EQ(config.downstream_write_timeout_ms, 4U);
+  EXPECT_EQ(config.max_in_flight, 5U);
+  EXPECT_EQ(config.max_in_flight_per_key, 6U);
+  EXPECT_EQ(config.rpm_burst, 7U);
+  EXPECT_EQ(config.rpm_limit, 8U);
+  EXPECT_EQ(config.max_tracked_api_keys, 9U);
+}
+
 TEST(ConfigTest, BracketedIPv6UsesBareAddressForResolution) {
   const auto config = parse({"--upstream", "[::1]:9001"}).config;
   EXPECT_EQ(config.upstream_host, "::1");
@@ -68,11 +96,66 @@ TEST(ConfigTest, UsageListsEverySupportedFlag) {
   std::ostringstream out;
   print_usage(out);
   const auto usage = out.str();
-  for (auto flag :
-       {"--listen", "--upstream", "--max-request-header-bytes", "--max-request-bytes",
-        "--max-upstream-header-bytes", "--max-error-body-bytes", "--max-read-chunk-bytes",
-        "--max-sse-event-bytes", "--help", "-h", "--version", "-v"}) {
+  for (auto flag : {"--listen",
+                    "--upstream",
+                    "--max-request-header-bytes",
+                    "--max-request-bytes",
+                    "--max-upstream-header-bytes",
+                    "--max-error-body-bytes",
+                    "--max-read-chunk-bytes",
+                    "--max-sse-event-bytes",
+                    "--request-read-timeout-ms",
+                    "--first-response-timeout-ms",
+                    "--stream-idle-timeout-ms",
+                    "--downstream-write-timeout-ms",
+                    "--max-in-flight",
+                    "--max-in-flight-per-key",
+                    "--rpm-limit",
+                    "--rpm-burst",
+                    "--max-tracked-api-keys",
+                    "--help",
+                    "-h",
+                    "--version",
+                    "-v"}) {
     EXPECT_NE(usage.find(flag), std::string::npos) << flag;
+  }
+}
+
+TEST(ConfigTest, ValidatesWeekTwoNumericRanges) {
+  for (auto flag : {"--request-read-timeout-ms", "--first-response-timeout-ms",
+                    "--stream-idle-timeout-ms", "--downstream-write-timeout-ms"}) {
+    SCOPED_TRACE(flag);
+    EXPECT_NO_THROW(parse({flag, "1"}));
+    EXPECT_NO_THROW(parse({flag, "86400000"}));
+    EXPECT_THROW(parse({flag, "0"}), std::invalid_argument);
+    EXPECT_THROW(parse({flag, "86400001"}), std::invalid_argument);
+  }
+  for (auto flag : {"--max-in-flight", "--max-tracked-api-keys"}) {
+    SCOPED_TRACE(flag);
+    EXPECT_NO_THROW(parse({flag, "1"}));
+    EXPECT_THROW(parse({flag, "0"}), std::invalid_argument);
+  }
+  for (auto flag : {"--max-in-flight-per-key", "--rpm-limit", "--rpm-burst"}) {
+    SCOPED_TRACE(flag);
+    EXPECT_NO_THROW(parse({flag, "0"}));
+    for (auto value : {"", "-1", "+1", " 0", "0x1", "1.0", "18446744073709551616"}) {
+      EXPECT_THROW(parse({"--rpm-limit", "1", flag, value}), std::invalid_argument);
+    }
+  }
+}
+
+TEST(ConfigTest, ValidatesEffectiveBurstAndScaledRpmAfterParsingAllFlags) {
+  EXPECT_THROW(parse({"--rpm-burst", "1"}), std::invalid_argument);
+  EXPECT_THROW(parse({"--rpm-burst", "1", "--rpm-limit", "0"}), std::invalid_argument);
+  EXPECT_THROW(parse({"--rpm-limit", "0", "--rpm-burst", "1"}), std::invalid_argument);
+  EXPECT_NO_THROW(parse({"--rpm-burst", "1", "--rpm-limit", "10"}));
+  // floor(UINT64_MAX / 60e9) for capacity, floor(UINT64_MAX / 1e9) for units/sec.
+  EXPECT_NO_THROW(parse({"--rpm-limit", "307445734", "--rpm-burst", "0"}));
+  EXPECT_THROW(parse({"--rpm-limit", "307445735"}), std::invalid_argument);
+  EXPECT_THROW(parse({"--rpm-limit", "1", "--rpm-burst", "307445735"}), std::invalid_argument);
+  if constexpr (sizeof(std::size_t) > 4) {
+    EXPECT_NO_THROW(parse({"--rpm-limit", "18446744073", "--rpm-burst", "307445734"}));
+    EXPECT_THROW(parse({"--rpm-limit", "18446744074", "--rpm-burst", "1"}), std::invalid_argument);
   }
 }
 

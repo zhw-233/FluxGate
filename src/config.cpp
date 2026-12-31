@@ -12,34 +12,52 @@ namespace fluxgate {
 namespace {
 
 // Reserve flat_buffer read headroom and Beast's final chunk CRLF allowance.
-constexpr auto max_header_bytes =
-    std::min<std::size_t>(std::numeric_limits<std::size_t>::max() - http_read_size,
-                          std::numeric_limits<std::uint32_t>::max() - 2);
+const auto max_header_bytes = std::min<std::size_t>(
+    {std::numeric_limits<std::size_t>::max() - http_read_size,
+     std::numeric_limits<std::uint32_t>::max() - 2, std::string{}.max_size()});
 
 using LimitMember = std::size_t Config::*;
+constexpr auto max_count = std::numeric_limits<std::size_t>::max();
+constexpr std::size_t max_timeout_ms = 86'400'000;
 
 struct Limit {
   std::string_view flag;
   LimitMember member;
+  std::size_t maximum = std::string{}.max_size();
+  bool allow_zero = false;
 };
 
-constexpr Limit limits[] = {
-    {"--max-request-header-bytes", &Config::max_request_header_bytes},
+const Limit limits[] = {
+    {"--max-request-header-bytes", &Config::max_request_header_bytes, max_header_bytes},
     {"--max-request-bytes", &Config::max_request_body_bytes},
-    {"--max-upstream-header-bytes", &Config::max_upstream_header_bytes},
+    {"--max-upstream-header-bytes", &Config::max_upstream_header_bytes, max_header_bytes},
     {"--max-error-body-bytes", &Config::max_error_body_bytes},
     {"--max-read-chunk-bytes", &Config::max_read_chunk_bytes},
     {"--max-sse-event-bytes", &Config::max_sse_event_bytes},
+    {"--request-read-timeout-ms", &Config::request_read_timeout_ms, max_timeout_ms},
+    {"--first-response-timeout-ms", &Config::first_response_timeout_ms, max_timeout_ms},
+    {"--stream-idle-timeout-ms", &Config::stream_idle_timeout_ms, max_timeout_ms},
+    {"--downstream-write-timeout-ms", &Config::downstream_write_timeout_ms, max_timeout_ms},
+    {"--max-in-flight", &Config::max_in_flight, max_count},
+    {"--max-in-flight-per-key", &Config::max_in_flight_per_key, max_count, true},
+    {"--rpm-limit", &Config::rpm_limit, max_count, true},
+    {"--rpm-burst", &Config::rpm_burst, max_count, true},
+    {"--max-tracked-api-keys", &Config::max_tracked_api_keys, max_count},
 };
 
 template <class T>
-bool positive_integer(std::string_view value, T& result) {
+bool non_negative_integer(std::string_view value, T& result) {
   if (value.empty()) {
     return false;
   }
   const auto* end = value.data() + value.size();
   const auto [ptr, error] = std::from_chars(value.data(), end, result);
-  return error == std::errc{} && ptr == end && result != 0;
+  return error == std::errc{} && ptr == end;
+}
+
+template <class T>
+bool positive_integer(std::string_view value, T& result) {
+  return non_negative_integer(value, result) && result != 0;
 }
 
 bool valid_host(std::string_view host) {
@@ -86,6 +104,18 @@ bool parse_endpoint(std::string_view value, std::string& host, std::uint16_t& po
 
 }  // namespace
 
+std::uint64_t Config::checked_rpm_capacity() const {
+  if (rpm_limit == 0 && rpm_burst != 0) {
+    throw std::invalid_argument("--rpm-burst requires a positive --rpm-limit");
+  }
+  constexpr auto max_units = std::numeric_limits<std::uint64_t>::max();
+  const auto burst = rpm_burst == 0 ? rpm_limit : rpm_burst;
+  if (rpm_limit > max_units / 1'000'000'000ULL || burst > max_units / kTokenScale) {
+    throw std::invalid_argument("--rpm-limit or effective --rpm-burst exceeds token bucket range");
+  }
+  return burst * kTokenScale;
+}
+
 CliOptions parse_cli(std::span<const std::string_view> args) {
   CliOptions options;
   auto& config = options.config;
@@ -116,15 +146,17 @@ CliOptions parse_cli(std::span<const std::string_view> args) {
         throw std::invalid_argument(std::string(flag) + " requires host:port with port 1..65535");
       }
     } else {
-      auto& bytes = config.*limit->member;
-      const bool header = limit->member == &Config::max_request_header_bytes ||
-                          limit->member == &Config::max_upstream_header_bytes;
-      if (!positive_integer(value, bytes) || bytes > std::string{}.max_size() ||
-          (header && bytes > max_header_bytes)) {
-        throw std::invalid_argument(std::string(flag) + " requires a positive in-range byte count");
+      auto& count = config.*limit->member;
+      const bool valid =
+          limit->allow_zero ? non_negative_integer(value, count) : positive_integer(value, count);
+      if (!valid || count > limit->maximum) {
+        throw std::invalid_argument(std::string(flag) + " requires an integer in range " +
+                                    (limit->allow_zero ? "0.." : "1..") +
+                                    std::to_string(limit->maximum));
       }
     }
   }
+  (void)config.checked_rpm_capacity();
   return options;
 }
 
