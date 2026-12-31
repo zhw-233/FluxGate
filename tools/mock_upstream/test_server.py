@@ -1822,7 +1822,7 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
             sock.settimeout(2.0)
 
-            def open_and_read_prefix() -> bytes:
+            def open_and_read_first_event() -> tuple[bytes, bytes]:
                 sock.connect((self.host, self.port))
                 req_body = json.dumps(
                     {"model": "mock-burst-stream", "mock": {"event_count": 4096, "event_bytes": 4096}}
@@ -1837,18 +1837,59 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                     ).encode("ascii")
                     + req_body
                 )
-                return sock.recv(64)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    data = sock.recv(4096)
+                    if not data:
+                        raise EOFError("premature EOF reading headers")
+                    buf.extend(data)
+                idx = buf.index(b"\r\n\r\n") + 4
+                head = bytes(buf[:idx])
+                del buf[:idx]
+                while b"\r\n" not in buf:
+                    data = sock.recv(4096)
+                    if not data:
+                        raise EOFError("premature EOF reading chunk size")
+                    buf.extend(data)
+                size_idx = buf.index(b"\r\n")
+                chunk_size = int(buf[:size_idx], 16)
+                del buf[: size_idx + 2]
+                while len(buf) < chunk_size + 2:
+                    data = sock.recv(4096)
+                    if not data:
+                        raise EOFError("premature EOF reading first chunk")
+                    buf.extend(data)
+                return head, bytes(buf[:chunk_size])
 
-            prefix = await asyncio.wait_for(asyncio.to_thread(open_and_read_prefix), timeout=3.0)
-            self.assertTrue(prefix.startswith(b"HTTP/1.1 200 OK"))
+            head, first_chunk = await asyncio.wait_for(
+                asyncio.to_thread(open_and_read_first_event), timeout=3.0
+            )
+            self.assertTrue(head.startswith(b"HTTP/1.1 200 OK"))
+            self.assertEqual(len(first_chunk), 4096)
+            self.assertIn(b"seq=000000:", first_chunk)
 
-            # Wait until writes stall strictly below 4096.
-            await asyncio.sleep(0.15)
-            s1 = await self._get_stats()
-            await asyncio.sleep(0.25)
-            s2 = await self._get_stats()
-            self.assertEqual(s1["burst_events_written"], s2["burst_events_written"])
-            self.assertLess(s2["burst_events_written"], 4096)
+            # Poll until a positive, incomplete, active plateau is established.
+            plateau_ok = False
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                s1 = await self._get_stats()
+                if (
+                    s1["active_connections"] == 1
+                    and s1["aborted_streams"] == 0
+                    and 0 < s1["burst_events_written"] < 4096
+                ):
+                    await asyncio.sleep(0.25)
+                    s2 = await self._get_stats()
+                    if (
+                        s2["active_connections"] == 1
+                        and s2["aborted_streams"] == 0
+                        and s2["burst_events_written"] == s1["burst_events_written"] < 4096
+                    ):
+                        plateau_ok = True
+                        break
+                else:
+                    await asyncio.sleep(0.03)
+            self.assertTrue(plateau_ok, f"burst did not stall cleanly: {await self._get_stats()!r}")
 
             sock.close()
             final_stats = await self._wait_stats(
@@ -1856,6 +1897,7 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 timeout_s=2.0,
             )
             self.assertEqual(final_stats["completed_streams"], 0)
+            self.assertGreater(final_stats["burst_events_written"], 0)
             self.assertLess(final_stats["burst_events_written"], 4096)
         finally:
             sock.close()
@@ -1900,6 +1942,61 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             except (asyncio.TimeoutError, OSError):
                 pass
             del r
+
+    async def test_control_reset_does_not_abort_new_generation_stream_during_cleanup(self) -> None:
+        # P1-1 regression: start an active lockstep stream whose cleanup yields across a barrier,
+        # trigger reset_all(), and concurrently launch a new-generation stream during that await.
+        client = await self._open_lockstep("reset-race", events=2, step_timeout_ms=5000)
+        try:
+            await client.read_until(b"\r\n\r\n")
+            await client.read_one_http_chunk()
+            await self._wait_stats(lambda s: s["active_connections"] == 1)
+
+            gate = self.server._lockstep_gates["reset-race"]
+            orig_task = gate.owner_task
+            assert orig_task is not None
+            release_cleanup = asyncio.Event()
+            entered_cleanup = asyncio.Event()
+
+            async def barrier_owner() -> None:
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    entered_cleanup.set()
+                    await release_cleanup.wait()
+                    raise
+
+            barrier_task = asyncio.create_task(barrier_owner())
+            await asyncio.sleep(0)
+            gate.owner_task = barrier_task
+
+            reset_task = asyncio.create_task(self.server.reset_all())
+            await asyncio.wait_for(entered_cleanup.wait(), timeout=2.0)
+
+            # While reset_all() is awaiting old-generation cleanup, run a brand-new POST.
+            new_raw = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"model": "mock-basic"}).encode("utf-8"),
+            )
+            self.assertEqual(split_http_response(new_raw)[0], 200)
+
+            release_cleanup.set()
+            await asyncio.wait_for(reset_task, timeout=2.0)
+            if not orig_task.done():
+                orig_task.cancel()
+                await asyncio.gather(orig_task, return_exceptions=True)
+
+            stats = await self._wait_stats(lambda s: s["active_connections"] == 0)
+            self.assertEqual(stats["total_connections"], 1)
+            self.assertEqual(stats["completed_streams"], 1)
+            self.assertEqual(stats["aborted_streams"], 0)
+            self.assertEqual(stats["scenarios"], {"basic": 1})
+        finally:
+            await client.close()
 
 
 if __name__ == "__main__":

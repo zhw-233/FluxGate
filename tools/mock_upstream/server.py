@@ -958,6 +958,10 @@ class _DataStreamTracker:
         if self._generation == self._server._stats_generation:
             self._server._burst_events_written += 1
 
+    def record_interim_response(self) -> None:
+        if self._generation == self._server._stats_generation:
+            self._server._interim_responses_sent += 1
+
     def finish(self) -> None:
         if self._closed:
             return
@@ -1036,6 +1040,7 @@ class MockUpstreamServer:
         self._completed_streams: int = 0
         self._aborted_streams: int = 0
         self._burst_events_written: int = 0
+        self._interim_responses_sent: int = 0
         self._last_abort_monotonic: float | None = None
         self._scenario_counts: dict[str, int] = {}
 
@@ -1146,12 +1151,15 @@ class MockUpstreamServer:
             "completed_streams": self._completed_streams,
             "aborted_streams": self._aborted_streams,
             "burst_events_written": self._burst_events_written,
+            "interim_responses_sent": self._interim_responses_sent,
             "last_abort_monotonic": self._last_abort_monotonic,
             "scenarios": dict(self._scenario_counts),
         }
 
     async def reset_all(self) -> None:
         """Reset stats, requests, queued overrides, and abort active data-plane streams."""
+        # Detach all prior-generation state synchronously before the first await so
+        # any new POST arriving during cancellation belongs strictly to the new generation.
         self._stats_generation += 1
         self.requests.clear()
         self._next_scenarios.clear()
@@ -1160,24 +1168,47 @@ class MockUpstreamServer:
         self._completed_streams = 0
         self._aborted_streams = 0
         self._burst_events_written = 0
+        self._interim_responses_sent = 0
         self._last_abort_monotonic = None
         self._scenario_counts.clear()
 
-        await self.reset_lockstep(None)
-
-        current_task = asyncio.current_task()
         prior_entries = list(self._active_data_streams.values())
         self._active_data_streams.clear()
+        prior_gates = list(self._lockstep_gates.values())
+        self._lockstep_gates.clear()
+
+        current_task = asyncio.current_task()
         tasks_to_await: list[asyncio.Task[None]] = []
+        seen_tasks: set[asyncio.Task[None]] = set()
+
+        for gate in prior_gates:
+            if gate.active:
+                gate.active = False
+                gate.abandoned = True
+                if gate.owner_channel is not None:
+                    gate.owner_channel.abort()
+                if (
+                        gate.owner_task is not None
+                        and gate.owner_task is not current_task
+                        and not gate.owner_task.done()
+                        and gate.owner_task not in seen_tasks
+                ):
+                    gate.owner_task.cancel()
+                    seen_tasks.add(gate.owner_task)
+                    tasks_to_await.append(gate.owner_task)
+
         for owner_task, owner_channel in prior_entries:
             owner_channel.abort()
             if (
                     owner_task is not None
                     and owner_task is not current_task
                     and not owner_task.done()
+                    and owner_task not in seen_tasks
             ):
                 owner_task.cancel()
+                seen_tasks.add(owner_task)
                 tasks_to_await.append(owner_task)
+
         if tasks_to_await:
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
 
@@ -2027,6 +2058,7 @@ class MockUpstreamServer:
             ).encode("ascii")
             channel.write(interim)
             await channel.drain()
+            tracker.record_interim_response()
 
         if delay_s > 0:
             if await wait_delay_or_disconnect(reader, delay_s) != "elapsed":
@@ -2305,6 +2337,30 @@ class MockUpstreamServer:
         tracker.mark_entered()
 
         eof_task = asyncio.create_task(_wait_for_eof(reader))
+        async def drain_or_eof() -> bool:
+            """Drain channel while racing against peer EOF; returns False if disconnected."""
+            if eof_task.done() or reader.at_eof():
+                return False
+            if transport is not None and transport.get_write_buffer_size() >= write_high:
+                drain_task = asyncio.create_task(channel.drain())
+                try:
+                    done, _ = await asyncio.wait(
+                        {drain_task, eof_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if eof_task in done and drain_task not in done:
+                        drain_task.cancel()
+                        await asyncio.gather(drain_task, return_exceptions=True)
+                        return False
+                    await drain_task
+                finally:
+                    if not drain_task.done():
+                        drain_task.cancel()
+                    await asyncio.gather(drain_task, return_exceptions=True)
+            else:
+                await channel.drain()
+            return not (eof_task.done() or reader.at_eof())
+
         try:
             for seq in range(event_count):
                 if eof_task.done() or reader.at_eof():
@@ -2317,39 +2373,21 @@ class MockUpstreamServer:
                 )
                 sse_event = f"data: {ev_json}\n\n".encode("utf-8")
                 channel.write(encode_http_chunk(sse_event))
-                if transport is not None and transport.get_write_buffer_size() >= write_high:
-                    drain_task = asyncio.create_task(channel.drain())
-                    try:
-                        done, _ = await asyncio.wait(
-                            {drain_task, eof_task},
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        if eof_task in done and drain_task not in done:
-                            drain_task.cancel()
-                            await asyncio.gather(drain_task, return_exceptions=True)
-                            tracker.mark_aborted()
-                            return
-                        await drain_task
-                    finally:
-                        if not drain_task.done():
-                            drain_task.cancel()
-                            await asyncio.gather(drain_task, return_exceptions=True)
-                else:
-                    await channel.drain()
-
-                if eof_task.done() or reader.at_eof():
+                if not await drain_or_eof():
                     tracker.mark_aborted()
                     return
                 tracker.record_burst_event()
 
             channel.write(encode_http_chunk(b"data: [DONE]\n\n"))
             channel.write(FINAL_HTTP_CHUNK)
-            await channel.drain()
+            if not await drain_or_eof():
+                tracker.mark_aborted()
+                return
             tracker.mark_completed()
         finally:
             if not eof_task.done():
                 eof_task.cancel()
-                await asyncio.gather(eof_task, return_exceptions=True)
+            await asyncio.gather(eof_task, return_exceptions=True)
 
 
 async def run_server_cli(host: str, port: int, port_file: str | None) -> None:

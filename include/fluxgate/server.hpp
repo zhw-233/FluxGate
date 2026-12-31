@@ -17,6 +17,10 @@ class Session;
 class Server {
  public:
   Server(boost::asio::io_context& context, Config config);
+  Server(const Server&) = delete;
+  Server& operator=(const Server&) = delete;
+  Server(Server&&) = delete;
+  Server& operator=(Server&&) = delete;
   void start();
   void stop() noexcept;
 

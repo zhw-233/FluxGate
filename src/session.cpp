@@ -362,7 +362,8 @@ void Session::watch_disconnect() {
     error_code peek_ec;
     const auto bytes =
         self->downstream_.receive(asio::buffer(&byte, 1), tcp::socket::message_peek, peek_ec);
-    if (peek_ec == asio::error::would_block || peek_ec == asio::error::try_again) {
+    if (peek_ec == asio::error::would_block || peek_ec == asio::error::try_again ||
+        peek_ec == asio::error::interrupted) {
       self->watch_disconnect();
     } else if (peek_ec || bytes == 0) {
       self->close_once(CloseReason::ClientDisconnected);
@@ -460,21 +461,26 @@ asio::awaitable<void> Session::run() {
   if (closed_ || (response_claim_.claimed() && state_ == State::RejectingPreCommit)) {
     co_return;
   }
-  switch (state_) {
-    case State::ReadingClientRequest:
-      if (failure == http::error::header_limit) {
-        co_return co_await send_json(http::status::request_header_fields_too_large);
-      }
-      co_return co_await send_json(failure == http::error::body_limit
-                                       ? http::status::payload_too_large
-                                       : http::status::bad_request);
-    case State::ConnectingUpstream:
-    case State::SendingUpstreamRequest:
-    case State::WaitingUpstreamHeaders:
-    case State::Relaying:
-      co_return co_await send_json(http::status::bad_gateway);
-    default:
-      close_once(CloseReason::InternalError);
+  try {
+    switch (state_) {
+      case State::ReadingClientRequest:
+        if (failure == http::error::header_limit) {
+          co_return co_await send_json(http::status::request_header_fields_too_large);
+        }
+        co_return co_await send_json(failure == http::error::body_limit
+                                         ? http::status::payload_too_large
+                                         : http::status::bad_request);
+      case State::ConnectingUpstream:
+      case State::SendingUpstreamRequest:
+      case State::WaitingUpstreamHeaders:
+      case State::Relaying:
+        co_return co_await send_json(http::status::bad_gateway);
+      default:
+        close_once(CloseReason::InternalError);
+    }
+  } catch (...) {
+    close_once(CloseReason::InternalError);
+    throw;
   }
 }
 

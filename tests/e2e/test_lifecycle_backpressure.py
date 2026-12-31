@@ -181,6 +181,48 @@ def event_json(event):
     return json.loads(event[6:-2].decode("utf-8"))
 
 
+def expected_burst_event(seq: int, event_bytes: int, model: str = "mock-burst_stream") -> bytes:
+    """Independently construct the exact expected UTF-8 wire bytes for burst event `seq`."""
+    base_payload = {
+        "id": f"chatcmpl-burst-{seq:06d}",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": model,
+        "choices": [{"index": 0, "delta": {"content": f"seq={seq:06d}:"}, "finish_reason": None}],
+    }
+    base_len = len(("data: " + json.dumps(base_payload, separators=(",", ":"), ensure_ascii=False) + "\n\n").encode("utf-8"))
+    pad_len = event_bytes - base_len
+    if pad_len < 0:
+        raise ValueError(f"event_bytes {event_bytes} smaller than minimum {base_len}")
+    base_payload["choices"][0]["delta"]["content"] = f"seq={seq:06d}:" + ("B" * pad_len)
+    raw = ("data: " + json.dumps(base_payload, separators=(",", ":"), ensure_ascii=False) + "\n\n").encode("utf-8")
+    assert len(raw) == event_bytes
+    return raw
+
+
+async def read_chunk_allow_post_terminator_reset(reader):
+    """Path B chunk reader: allows ECONNRESET ONLY after exact 0 CRLF CRLF terminator."""
+    line = await reader.readline()
+    if not line:
+        return None
+    if not re.fullmatch(rb"[0-9a-fA-F]+\r\n", line):
+        raise ValueError(f"invalid chunk size: {line!r}")
+    size = int(line, 16)
+    if size == 0 and line != b"0\r\n":
+        raise ValueError("noncanonical final chunk")
+    data = await reader.readexactly(size)
+    if await reader.readexactly(2) != b"\r\n":
+        raise ValueError("missing chunk CRLF")
+    if size == 0:
+        try:
+            trailing = await reader.read(1)
+        except ConnectionResetError:
+            return b""
+        if trailing:
+            raise ValueError("trailing bytes after HTTP message")
+    return data
+
+
 def parse_ps_cputime(text: str) -> float:
     """Parse `ps -o time=` format ([DD-]HH:MM:SS[.cc] or MM:SS[.cc]) to seconds."""
     token = text.strip()
@@ -306,10 +348,12 @@ class RawBlockingSocket:
                 raise ValueError("noncanonical final chunk")
             if self.read_exact(2, timeout=timeout) != b"\r\n":
                 raise ValueError("missing final chunk CRLF")
-            # Confirm clean EOF
+            # Reject any trailing data already buffered OR arriving on the socket.
+            if self.buf:
+                raise ValueError(f"trailing buffered bytes after final chunk: {bytes(self.buf)!r}")
             remaining = self._recv_more(1, timeout)
             if remaining:
-                raise ValueError("trailing bytes after final chunk")
+                raise ValueError(f"trailing bytes after final chunk: {remaining!r}")
             return b""
         payload = self.read_exact(size, timeout=timeout)
         if self.read_exact(2, timeout=timeout) != b"\r\n":
@@ -326,7 +370,7 @@ class RawBlockingSocket:
                 raise TimeoutError("timed out draining remaining bytes")
             try:
                 data = self._recv_more(65536, remaining)
-            except (ConnectionResetError, BrokenPipeError, OSError):
+            except (ConnectionResetError, BrokenPipeError):
                 break
             if not data:
                 break
@@ -445,6 +489,8 @@ class LifecycleHelperTests(BaseWireCase):
                 chunks = []
                 while True:
                     chunk = sock.read_chunk()
+                    if chunk is None:
+                        raise AssertionError("unexpected premature EOF")
                     if chunk == b"":
                         break
                     chunks.append(chunk)
@@ -456,7 +502,27 @@ class LifecycleHelperTests(BaseWireCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers["transfer-encoding"].lower(), "chunked")
         self.assertEqual(len(chunks), 5)
-        self.assertEqual(chunks[-1], DONE)
+        for seq in range(4):
+            self.assertEqual(chunks[seq], expected_burst_event(seq, 512))
+        self.assertEqual(chunks[4], DONE)
+
+    async def test_raw_blocking_socket_rejects_trailing_buffered_bytes_and_propagates_timeout(self):
+        # Verify buffered trailing bytes after 0\r\n\r\n are rejected without ignoring self.buf.
+        s1, s2 = socket.socketpair()
+        try:
+            wrapper = object.__new__(RawBlockingSocket)
+            wrapper.sock = s1
+            wrapper.buf = bytearray(b"0\r\n\r\nEXTRA")
+            with self.assertRaisesRegex(ValueError, "trailing buffered bytes"):
+                wrapper.read_chunk(timeout=0.5)
+
+            # Verify read_all_remaining propagates TimeoutError on an open silent socket.
+            wrapper.buf = bytearray()
+            with self.assertRaises(TimeoutError):
+                wrapper.read_all_remaining(timeout=0.05)
+        finally:
+            s1.close()
+            s2.close()
 
 
 class LifecycleBackpressureTests(BaseWireCase):
@@ -634,7 +700,7 @@ class LifecycleBackpressureTests(BaseWireCase):
         self.assertEqual(stats["admitted_total"], 0)
 
     async def test_first_response_timeout_and_delayed_103(self):
-        await self.start_proxy("--first-response-timeout-ms", "400")
+        await self.start_proxy("--first-response-timeout-ms", "500")
 
         # (a) delay_headers exceeds first_response_timeout_ms -> 504 gateway_error, no POST retry
         resp1 = await self.chat("delay_headers", delay_ms=2000, timeout=3)
@@ -647,15 +713,16 @@ class LifecycleBackpressureTests(BaseWireCase):
         self.assertEqual(len(self.mock.requests), 1)
         self.assertEqual(m1["completed_streams"], 0)
 
-        # (b) delayed_103 sends 3 interims spaced by 200ms (<400ms each, 800ms total >400ms)
-        # Proves 1xx never resets cumulative first_response_timeout_ms.
-        resp2 = await self.chat("delayed_103", interim_count=3, interim_delay_ms=200, timeout=3)
+        # (b) delayed_103 sends 3 interims spaced by 150ms (150, 300, 450ms < 500ms; final at 600ms > 500ms).
+        # A buggy gateway resetting its 500ms timer per 103 would return 200 instead of 504!
+        resp2 = await self.chat("delayed_103", interim_count=3, interim_delay_ms=150, timeout=3)
         err2 = self.assert_json(resp2, 504)
         self.assertEqual(err2["error"]["type"], "gateway_error")
-        await poll_until(
+        m2 = await poll_until(
             self.mock_stats,
             lambda s: s["active_connections"] == 0 and s["aborted_streams"] == 2,
         )
+        self.assertGreaterEqual(m2["interim_responses_sent"], 2)
         self.assertEqual(len(self.mock.requests), 2)
 
         stats = await poll_until(
@@ -665,11 +732,13 @@ class LifecycleBackpressureTests(BaseWireCase):
         self.assertEqual(stats["close_reasons"]["upstream_timeout"], 2)
 
     async def test_pre_commit_slow_error_body_timeout(self):
+        # first_response_timeout_ms (8000ms) >> test deadline (2.5s) >> stream_idle_timeout_ms (300ms)
+        # so a gateway wrongly keeping FirstResponse instead of StreamIdle fails deterministically.
         await self.start_proxy(
-            "--stream-idle-timeout-ms", "300", "--first-response-timeout-ms", "2000"
+            "--stream-idle-timeout-ms", "300", "--first-response-timeout-ms", "8000"
         )
         resp = await self.chat(
-            "slow_error_body", status=500, stall_ms=2000, total_bytes=100, initial_bytes=10, timeout=3
+            "slow_error_body", status=500, stall_ms=5000, total_bytes=100, initial_bytes=10, timeout=2.5
         )
         err = self.assert_json(resp, 504)
         self.assertEqual(err["error"]["type"], "gateway_error")
@@ -703,9 +772,9 @@ class LifecycleBackpressureTests(BaseWireCase):
         self.assertEqual(stats["close_reasons"]["stream_idle_timeout"], 1)
 
     async def test_idle_timeout_suspended_during_slow_downstream_write(self):
-        # stream_idle_timeout_ms (300ms) < pause (600ms) < downstream_write_timeout_ms (2500ms)
+        # stream_idle_timeout_ms (300ms) < measured stalled pause (550ms) < downstream_write_timeout_ms (3000ms)
         await self.start_proxy(
-            "--stream-idle-timeout-ms", "300", "--downstream-write-timeout-ms", "2500"
+            "--stream-idle-timeout-ms", "300", "--downstream-write-timeout-ms", "3000"
         )
         event_count = 4096
         event_bytes = 4096
@@ -720,43 +789,59 @@ class LifecycleBackpressureTests(BaseWireCase):
             status, headers = await asyncio.to_thread(sock.read_head, timeout=3.0)
             self.assert_stream_head(status, headers)
             first = await asyncio.to_thread(sock.read_chunk, timeout=3.0)
-            self.assertIsNotNone(first)
-            self.assertTrue(
-                event_json(first)["choices"][0]["delta"]["content"].startswith("seq=000000:")
-            )
+            self.assertEqual(first, expected_burst_event(0, event_bytes))
 
-            # Wait until backpressure stalls FluxGate inside downstream write, then hold 600ms (>300ms idle).
-            await poll_until(
-                self.mock_stats,
-                lambda s: s["burst_events_written"] > 0,
-                timeout=3.0,
-            )
-            await asyncio.sleep(0.6)
-            mid_stats = await self.mock_stats()
-            self.assertLess(mid_stats["burst_events_written"], event_count)
+            # Establish a positive, incomplete plateau FIRST so FluxGate is definitely stalled
+            # inside downstream write before we start the measured >stream_idle_timeout_ms pause.
+            plateau_val = None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                s1 = await self.mock_stats()
+                if s1["active_connections"] == 1 and 0 < s1["burst_events_written"] < event_count:
+                    await asyncio.sleep(0.2)
+                    s2 = await self.mock_stats()
+                    if (
+                        s2["active_connections"] == 1
+                        and s2["burst_events_written"] == s1["burst_events_written"] < event_count
+                    ):
+                        plateau_val = s2["burst_events_written"]
+                        break
+                else:
+                    await asyncio.sleep(0.03)
+            self.assertIsNotNone(plateau_val, f"Failed to establish write stall plateau: {await self.mock_stats()!r}")
 
-            # Now resume reading and verify full clean completion (no spurious stream_idle_timeout!).
+            # Hold completely stalled for 550ms (> 300ms stream_idle_timeout_ms).
+            await asyncio.sleep(0.55)
+            after_pause = await self.mock_stats()
+            self.assertEqual(after_pause["active_connections"], 1)
+            self.assertEqual(after_pause["burst_events_written"], plateau_val)
+            mid_proxy = await self.proxy_stats()
+            self.assertEqual(mid_proxy["in_flight"], 1)
+            self.assertEqual(mid_proxy["close_reasons"]["stream_idle_timeout"], 0)
+
+            # Resume reading and verify exact byte-for-byte completion + terminal ordering.
             def drain_rest():
                 received = 1
                 saw_done = False
                 while True:
                     chunk = sock.read_chunk(timeout=5.0)
                     if chunk is None:
-                        raise AssertionError("premature EOF during recovery")
+                        raise AssertionError(f"premature EOF during recovery at seq={received}")
                     if chunk == b"":
                         break
+                    if saw_done:
+                        raise AssertionError("unexpected chunk after [DONE]")
                     if chunk == DONE:
+                        if received != event_count:
+                            raise AssertionError(f"premature [DONE] at seq={received}")
                         saw_done = True
                         continue
-                    obj = event_json(chunk)
-                    expected_prefix = f"seq={received:06d}:"
-                    actual = obj["choices"][0]["delta"]["content"]
-                    if not actual.startswith(expected_prefix):
-                        raise AssertionError(f"mismatch at {received}: {actual[:24]!r}")
+                    if chunk != expected_burst_event(received, event_bytes):
+                        raise AssertionError(f"byte mismatch at seq={received}")
                     received += 1
                 return received, saw_done
 
-            received, saw_done = await asyncio.wait_for(asyncio.to_thread(drain_rest), 15)
+            received, saw_done = await asyncio.wait_for(asyncio.to_thread(drain_rest), 20)
             self.assertEqual(received, event_count)
             self.assertTrue(saw_done)
         finally:
@@ -892,16 +977,19 @@ class LifecycleBackpressureTests(BaseWireCase):
             self.assert_stream_head(*await asyncio.wait_for(read_head(reader), 2))
             role_chunk = await asyncio.wait_for(read_chunk(reader), 2)
             self.assertEqual(event_json(role_chunk)["choices"][0]["delta"], {"role": "assistant"})
+            t_start = time.monotonic()
             cpu_before = get_process_cpu_seconds(self.proxy_process.pid)
             content_chunk = await asyncio.wait_for(read_chunk(reader), 3)
             self.assertEqual(event_json(content_chunk)["choices"][0]["delta"], {"content": "path-a-ok"})
             self.assertEqual(await asyncio.wait_for(read_chunk(reader), 2), DONE)
             self.assertEqual(await asyncio.wait_for(read_chunk(reader), 2), b"")
+            wall_a = time.monotonic() - t_start
             cpu_delta_a = get_process_cpu_seconds(self.proxy_process.pid) - cpu_before
+            self.assertGreaterEqual(wall_a, 0.35, f"Path A window too short: {wall_a:.3f}s")
             self.assertLess(cpu_delta_a, 0.15, f"Path A busy-spun: cpu_delta={cpu_delta_a:.3f}s")
 
         # Path A disconnect check: coalesced bytes were discarded from flat_buffer, so kernel
-        # disconnect detection must still remain active!
+        # disconnect detection remains active (deterministic buffer test also in lifecycle_test.cpp).
         coalesced_disc = (
             request(self.port, chat_body("role_then_stall", stall_ms=10000))
             + b"EXTRA_COALESCED_BYTES"
@@ -931,10 +1019,12 @@ class LifecycleBackpressureTests(BaseWireCase):
                 writer.close()
 
         # Path B: unexpected bytes sent onto the socket AFTER POST body during upstream wait.
+        # Per Spec 002 §1.3, Linux may emit TCP RST on close when kernel recv buffer has unread
+        # data, so accept ECONNRESET ONLY after verifying every event and canonical 0\r\n\r\n.
         raw_req_b = request(self.port, chat_body("role_then_stall", stall_ms=600, content="path-b-ok"))
         async with connection(self.port, raw_req_b) as (reader, writer):
             self.assert_stream_head(*await asyncio.wait_for(read_head(reader), 2))
-            role_chunk = await asyncio.wait_for(read_chunk(reader), 2)
+            role_chunk = await asyncio.wait_for(read_chunk_allow_post_terminator_reset(reader), 2)
             self.assertEqual(event_json(role_chunk)["choices"][0]["delta"], {"role": "assistant"})
             await poll_until(
                 self.mock_stats,
@@ -945,12 +1035,19 @@ class LifecycleBackpressureTests(BaseWireCase):
             writer.write(b"UNEXPECTED_PIPELINED_BYTES\r\n")
             await asyncio.wait_for(writer.drain(), 2)
 
+            t_start = time.monotonic()
             cpu_before = get_process_cpu_seconds(self.proxy_process.pid)
-            content_chunk = await asyncio.wait_for(read_chunk(reader), 3)
+            content_chunk = await asyncio.wait_for(read_chunk_allow_post_terminator_reset(reader), 3)
             self.assertEqual(event_json(content_chunk)["choices"][0]["delta"], {"content": "path-b-ok"})
-            self.assertEqual(await asyncio.wait_for(read_chunk(reader), 2), DONE)
-            self.assertEqual(await asyncio.wait_for(read_chunk(reader), 2), b"")
+            self.assertEqual(
+                await asyncio.wait_for(read_chunk_allow_post_terminator_reset(reader), 2), DONE
+            )
+            self.assertEqual(
+                await asyncio.wait_for(read_chunk_allow_post_terminator_reset(reader), 2), b""
+            )
+            wall_b = time.monotonic() - t_start
             cpu_delta_b = get_process_cpu_seconds(self.proxy_process.pid) - cpu_before
+            self.assertGreaterEqual(wall_b, 0.40, f"Path B window too short: {wall_b:.3f}s")
             self.assertLess(cpu_delta_b, 0.15, f"Path B busy-spun: cpu_delta={cpu_delta_b:.3f}s")
 
         stats = await poll_until(
@@ -978,28 +1075,27 @@ class LifecycleBackpressureTests(BaseWireCase):
             status, headers = await asyncio.to_thread(sock.read_head, timeout=3.0)
             self.assert_stream_head(status, headers)
             first = await asyncio.to_thread(sock.read_chunk, timeout=3.0)
-            self.assertIsNotNone(first)
-            self.assertEqual(len(first), event_bytes)
-            self.assertTrue(
-                event_json(first)["choices"][0]["delta"]["content"].startswith("seq=000000:")
-            )
+            self.assertEqual(first, expected_burst_event(0, event_bytes))
 
             # Confirm sustained stall: burst_events_written stops advancing across >=300ms while < event_count.
             stalled = False
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 s1 = await self.mock_stats()
-                if 0 < s1["burst_events_written"] < event_count:
+                if s1["active_connections"] == 1 and 0 < s1["burst_events_written"] < event_count:
                     await asyncio.sleep(0.35)
                     s2 = await self.mock_stats()
-                    if s2["burst_events_written"] == s1["burst_events_written"] < event_count:
+                    if (
+                        s2["active_connections"] == 1
+                        and s2["burst_events_written"] == s1["burst_events_written"] < event_count
+                    ):
                         stalled = True
                         break
                 else:
                     await asyncio.sleep(0.05)
             self.assertTrue(stalled, f"Mock did not stall under slow consumer: {await self.mock_stats()!r}")
 
-            # Resume reading and verify all 4096 events arrive in exact sequence with 100% accuracy.
+            # Resume reading and verify ALL 4096 events match exact expected bytes + exact terminal order.
             def drain_and_verify():
                 seq = 1
                 saw_done = False
@@ -1009,18 +1105,18 @@ class LifecycleBackpressureTests(BaseWireCase):
                         raise AssertionError(f"truncated at seq={seq}")
                     if chunk == b"":
                         break
+                    if saw_done:
+                        raise AssertionError("unexpected chunk after [DONE]")
                     if chunk == DONE:
+                        if seq != event_count:
+                            raise AssertionError(f"premature [DONE] at seq={seq}")
                         saw_done = True
                         continue
-                    if len(chunk) != event_bytes:
-                        raise AssertionError(f"wrong event length at {seq}: {len(chunk)}")
-                    obj = event_json(chunk)
-                    if obj["id"] != f"chatcmpl-burst-{seq:06d}":
-                        raise AssertionError(f"wrong id at {seq}: {obj['id']!r}")
-                    content = obj["choices"][0]["delta"]["content"]
-                    prefix = f"seq={seq:06d}:"
-                    if not content.startswith(prefix) or set(content[len(prefix) :]) != {"B"}:
-                        raise AssertionError(f"corrupted content at {seq}")
+                    expected = expected_burst_event(seq, event_bytes)
+                    if chunk != expected:
+                        raise AssertionError(
+                            f"byte mismatch at seq={seq}: len={len(chunk)} vs {len(expected)}"
+                        )
                     seq += 1
                 return seq, saw_done
 
@@ -1158,6 +1254,17 @@ class LifecycleBackpressureTests(BaseWireCase):
                 self.assertEqual(await asyncio.wait_for(read_chunk(rb), 2), DONE)
                 self.assertEqual(await asyncio.wait_for(read_chunk(rb), 2), b"")
 
+            # Release ONLY gate_b; verify partial recovery (in_flight == 1 while gate_a stays open!).
+            await poll_until(self.proxy_stats, lambda s: s["in_flight"] == 1)
+
+            # While gate_a is STILL active, key-c MUST succeed for BOTH full burst RPM tokens
+            # (proving partial capacity recovery AND that the earlier in-flight 429 did not burn RPM!).
+            for _ in range(2):
+                self.stream_events(await self.chat("basic", headers={"Authorization": "Bearer key-c"}))
+            third_c = await self.chat("basic", headers={"Authorization": "Bearer key-c"})
+            self.assertEqual(self.assert_json(third_c, 429)["error"]["code"], "rpm_limit_exceeded")
+
+            # Only now release gate_a.
             await self.control("lockstep/ack", {"id": gate_a, "generation": gen_a, "seq": 0})
             self.assertEqual(await asyncio.wait_for(read_chunk(ra), 2), DONE)
             self.assertEqual(await asyncio.wait_for(read_chunk(ra), 2), b"")
@@ -1166,13 +1273,6 @@ class LifecycleBackpressureTests(BaseWireCase):
             self.proxy_stats,
             lambda s: s["active_connections"] == 1 and s["in_flight"] == 0,
         )
-
-        # Now key-c MUST still have BOTH full burst RPM tokens available!
-        for _ in range(2):
-            self.stream_events(await self.chat("basic", headers={"Authorization": "Bearer key-c"}))
-        # Immediate 3rd key-c hits RPM limit.
-        third_c = await self.chat("basic", headers={"Authorization": "Bearer key-c"})
-        self.assertEqual(self.assert_json(third_c, 429)["error"]["code"], "rpm_limit_exceeded")
 
         # key-a also still had its 2nd burst token unburned by the per-key in-flight 429!
         self.stream_events(await self.chat("basic", headers={"Authorization": "Bearer key-a"}))
@@ -1186,6 +1286,8 @@ class LifecycleBackpressureTests(BaseWireCase):
 
     async def test_warmed_fault_storm_resource_recovery(self):
         max_in_flight = 4
+        # Generous separation between harness sync (~10-50ms) and gateway timeouts (600ms)
+        # prevents loaded ASan CI runners from misclassifying held streams or disconnects as timeouts.
         await self.start_proxy(
             "--max-in-flight",
             str(max_in_flight),
@@ -1194,13 +1296,13 @@ class LifecycleBackpressureTests(BaseWireCase):
             "--rpm-burst",
             "2",
             "--request-read-timeout-ms",
-            "250",
+            "300",
             "--first-response-timeout-ms",
-            "350",
+            "600",
             "--stream-idle-timeout-ms",
-            "350",
+            "600",
             "--downstream-write-timeout-ms",
-            "400",
+            "450",
         )
 
         # 1. Warmup request + quiescent baseline capture
@@ -1214,7 +1316,7 @@ class LifecycleBackpressureTests(BaseWireCase):
         self.assertIsInstance(baseline_fds, int)
         self.assertGreater(baseline_fds, 0)
         base_reasons = dict(baseline["close_reasons"])
-        total_non_admin = 0
+        expected_deltas = {k: 0 for k in EXPECTED_CLOSE_REASONS}
 
         # 2. Upstream 429 relay (4 requests, distinct keys) -> normal_completion
         for i in range(4):
@@ -1223,50 +1325,55 @@ class LifecycleBackpressureTests(BaseWireCase):
             )
             self.assertEqual(resp.status, 429)
             self.assertEqual(resp.headers["retry-after"], "30")
-            total_non_admin += 1
+            expected_deltas["normal_completion"] += 1
 
         # 3. Local 429 RPM limit exceeded (2 pass + 4 rejected on one key)
         for idx in range(6):
             resp = await self.chat("basic", headers={"Authorization": "Bearer storm-rpm-key"})
             if idx < 2:
                 self.stream_events(resp)
+                expected_deltas["normal_completion"] += 1
             else:
                 self.assertEqual(self.assert_json(resp, 429)["error"]["code"], "rpm_limit_exceeded")
-            total_non_admin += 1
+                expected_deltas["rate_limited"] += 1
 
-        # 4. Local 429 max_in_flight exceeded (hold 4 locksteps + 3 overflow)
+        # 4. Local 429 max_in_flight exceeded (open 4 locksteps concurrently + 3 overflow)
         lock_gates = [uuid.uuid4().hex for _ in range(max_in_flight)]
-        lock_conns = []
-        lock_gens = []
-        try:
-            for i, gid in enumerate(lock_gates):
-                r, w = await asyncio.wait_for(asyncio.open_connection(HOST, self.port), 2)
-                lock_conns.append((r, w))
-                w.write(
-                    request(
-                        self.port,
-                        chat_body("lockstep", events=1, step_timeout_ms=5000, lockstep_id=gid),
-                        headers={"Authorization": f"Bearer storm-hold-{i}"},
-                    )
+
+        async def open_lockstep(i, gid):
+            r, w = await asyncio.wait_for(asyncio.open_connection(HOST, self.port), 2)
+            w.write(
+                request(
+                    self.port,
+                    chat_body("lockstep", events=1, step_timeout_ms=5000, lockstep_id=gid),
+                    headers={"Authorization": f"Bearer storm-hold-{i}"},
                 )
-                await asyncio.wait_for(w.drain(), 2)
-                self.assert_stream_head(*await asyncio.wait_for(read_head(r), 2))
-                c = await asyncio.wait_for(read_chunk(r), 2)
-                gen = int(re.fullmatch(r"chatcmpl-lockstep-g([0-9]+)-0", event_json(c)["id"])[1])
-                lock_gens.append(gen)
-                total_non_admin += 1
+            )
+            await asyncio.wait_for(w.drain(), 2)
+            self.assert_stream_head(*await asyncio.wait_for(read_head(r), 2))
+            c = await asyncio.wait_for(read_chunk(r), 2)
+            gen = int(re.fullmatch(r"chatcmpl-lockstep-g([0-9]+)-0", event_json(c)["id"])[1])
+            return gid, gen, r, w
+
+        opened = []
+        try:
+            opened = await asyncio.gather(*(open_lockstep(i, g) for i, g in enumerate(lock_gates)))
+            await poll_until(self.proxy_stats, lambda s: s["in_flight"] == max_in_flight)
+            expected_deltas["normal_completion"] += max_in_flight
 
             for i in range(3):
                 resp = await self.chat("basic", headers={"Authorization": f"Bearer storm-over-{i}"})
                 self.assertEqual(self.assert_json(resp, 429)["error"]["code"], "max_in_flight_exceeded")
-                total_non_admin += 1
+                expected_deltas["rate_limited"] += 1
 
-            for gid, gen, (r, _) in zip(lock_gates, lock_gens, lock_conns):
+            async def finish_lockstep(gid, gen, r):
                 await self.control("lockstep/ack", {"id": gid, "generation": gen, "seq": 0})
                 self.assertEqual(await asyncio.wait_for(read_chunk(r), 2), DONE)
                 self.assertEqual(await asyncio.wait_for(read_chunk(r), 2), b"")
+
+            await asyncio.gather(*(finish_lockstep(gid, gen, r) for gid, gen, r, _ in opened))
         finally:
-            for _, w in lock_conns:
+            for _, _, _, w in opened:
                 w.close()
                 try:
                     await asyncio.wait_for(w.wait_closed(), 1)
@@ -1280,27 +1387,27 @@ class LifecycleBackpressureTests(BaseWireCase):
                 self.assert_json(resp, 408)
 
         await asyncio.gather(*(silent_408() for _ in range(4)))
-        total_non_admin += 4
+        expected_deltas["request_read_timeout"] += 4
 
         # 6. 504 upstream_timeout (4 concurrent delay_headers)
         async def delay_504(i):
             resp = await self.chat(
-                "delay_headers", delay_ms=2000, headers={"Authorization": f"Bearer storm-504-{i}"}, timeout=3
+                "delay_headers", delay_ms=3000, headers={"Authorization": f"Bearer storm-504-{i}"}, timeout=3
             )
             self.assert_json(resp, 504)
 
         await asyncio.gather(*(delay_504(i) for i in range(4)))
-        total_non_admin += 4
+        expected_deltas["upstream_timeout"] += 4
 
         # 7. stream_idle_timeout (4 concurrent role_then_stall)
         async def idle_timeout(i):
             resp = await self.chat(
-                "role_then_stall", stall_ms=2000, headers={"Authorization": f"Bearer storm-idle-{i}"}, timeout=3
+                "role_then_stall", stall_ms=3000, headers={"Authorization": f"Bearer storm-idle-{i}"}, timeout=3
             )
             self.stream_events(resp, complete=False, done=False)
 
         await asyncio.gather(*(idle_timeout(i) for i in range(4)))
-        total_non_admin += 4
+        expected_deltas["stream_idle_timeout"] += 4
 
         # 8. midstream_abort (4 requests) -> upstream_error
         for i in range(4):
@@ -1308,7 +1415,7 @@ class LifecycleBackpressureTests(BaseWireCase):
                 "midstream_abort", headers={"Authorization": f"Bearer storm-abort-{i}"}
             )
             self.stream_events(resp, complete=False, done=False)
-            total_non_admin += 1
+            expected_deltas["upstream_error"] += 1
 
         # 9. oversized_event (2 requests) -> event_overflow
         for i in range(2):
@@ -1316,7 +1423,7 @@ class LifecycleBackpressureTests(BaseWireCase):
                 "oversized_event", headers={"Authorization": f"Bearer storm-ovf-{i}"}
             )
             self.stream_events(resp, complete=False, done=False)
-            total_non_admin += 1
+            expected_deltas["event_overflow"] += 1
 
         # 10. Frozen slow-consumer write timeout (3 sequential burst_streams) -> downstream_write_timeout
         for i in range(3):
@@ -1339,12 +1446,13 @@ class LifecycleBackpressureTests(BaseWireCase):
                 )
             finally:
                 sock.close()
-            total_non_admin += 1
+            expected_deltas["downstream_write_timeout"] += 1
 
         # 11. Pre-TTFT client disconnects (3) + Post-role client disconnects (3) -> client_disconnected
         await poll_until(self.mock_stats, lambda s: s["active_connections"] == 0)
         for i in range(3):
             entered_before = (await self.mock_stats())["entered_streams"]
+            disc_before = (await self.proxy_stats())["close_reasons"]["client_disconnected"]
             r, w = await asyncio.wait_for(asyncio.open_connection(HOST, self.port), 2)
             try:
                 w.write(
@@ -1363,14 +1471,20 @@ class LifecycleBackpressureTests(BaseWireCase):
                 w.close()
                 await asyncio.wait_for(w.wait_closed(), 1)
                 await poll_until(self.mock_stats, lambda s: s["active_connections"] == 0, timeout=1.5)
+                await poll_until(
+                    self.proxy_stats,
+                    lambda s, target=disc_before + 1: s["close_reasons"]["client_disconnected"] == target,
+                    timeout=1.5,
+                )
             finally:
                 if not w.is_closing():
                     w.close()
                 del r
-            total_non_admin += 1
+            expected_deltas["client_disconnected"] += 1
 
         for i in range(3):
             entered_before = (await self.mock_stats())["entered_streams"]
+            disc_before = (await self.proxy_stats())["close_reasons"]["client_disconnected"]
             r, w = await asyncio.wait_for(asyncio.open_connection(HOST, self.port), 2)
             try:
                 w.write(
@@ -1391,17 +1505,23 @@ class LifecycleBackpressureTests(BaseWireCase):
                 w.close()
                 await asyncio.wait_for(w.wait_closed(), 1)
                 await poll_until(self.mock_stats, lambda s: s["active_connections"] == 0, timeout=1.5)
+                await poll_until(
+                    self.proxy_stats,
+                    lambda s, target=disc_before + 1: s["close_reasons"]["client_disconnected"] == target,
+                    timeout=1.5,
+                )
             finally:
                 if not w.is_closing():
                     w.close()
-            total_non_admin += 1
+            expected_deltas["client_disconnected"] += 1
 
         # 12. Local request_rejected (3 malformed Bearer requests)
         for _ in range(3):
             bad = await self.chat("basic", headers={"Authorization": "Bearer"})
             self.assert_json(bad, 400)
-            total_non_admin += 1
+            expected_deltas["request_rejected"] += 1
 
+        total_non_admin = sum(expected_deltas.values())
         self.assertGreaterEqual(total_non_admin, 40)
 
         # Wait until completely quiescent on both Mock and FluxGate
@@ -1422,21 +1542,8 @@ class LifecycleBackpressureTests(BaseWireCase):
         self.assertLessEqual(final["peak_in_flight"], max_in_flight)
         self.assertEqual(final["open_fds"], baseline_fds)
 
-        deltas = {k: final["close_reasons"][k] - base_reasons[k] for k in EXPECTED_CLOSE_REASONS}
-        for required in (
-            "normal_completion",
-            "request_rejected",
-            "rate_limited",
-            "request_read_timeout",
-            "upstream_timeout",
-            "stream_idle_timeout",
-            "downstream_write_timeout",
-            "client_disconnected",
-            "upstream_error",
-            "event_overflow",
-        ):
-            self.assertGreaterEqual(deltas[required], 1, f"missing delta for {required}: {deltas!r}")
-        self.assertEqual(sum(deltas.values()), total_non_admin, f"deltas={deltas!r}")
+        actual_deltas = {k: final["close_reasons"][k] - base_reasons[k] for k in EXPECTED_CLOSE_REASONS}
+        self.assertEqual(actual_deltas, expected_deltas)
 
 
 if __name__ == "__main__":

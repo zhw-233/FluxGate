@@ -50,6 +50,9 @@ void Server::accept_next() {
       sessions_->insert(session);
       asio::co_spawn(acceptor_.get_executor(), session->run(),
                      [erase, session](std::exception_ptr error) {
+                       if (error && !session->closed()) {
+                         session->stop();
+                       }
                        // run() can also finish before the independent timeout writer.
                        if (session->closed() || error) {
                          erase(session);

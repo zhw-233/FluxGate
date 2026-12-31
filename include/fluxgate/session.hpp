@@ -27,6 +27,10 @@ class Session : public std::enable_shared_from_this<Session> {
   Session(boost::asio::ip::tcp::socket downstream, const Config& config,
           std::shared_ptr<AdmissionController> admission, std::shared_ptr<GatewayStats> stats,
           std::shared_ptr<EndpointResolver> resolver = {}, OnClose on_close = {});
+  Session(const Session&) = delete;
+  Session& operator=(const Session&) = delete;
+  Session(Session&&) = delete;
+  Session& operator=(Session&&) = delete;
   ~Session();
 
   boost::asio::awaitable<void> run();
