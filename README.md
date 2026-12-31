@@ -4,7 +4,7 @@
 
 **C++20 LLM Streaming Gateway & Cross-Event Text Redaction**
 
-> **Project Status — Day 0 Bootstrap**: The repository currently contains the design baseline, Week 1 specification, CMake/Ninja/CI build system, formatting checks, and a C++20 coroutine + Boost.Asio/Beast + `nlohmann::json` + GTest toolchain smoke suite. Proxy networking, admission control, and AC redaction are scheduled across Weeks 1–3 below.
+> **Project Status — Week 1 Complete (`001-streaming-proxy`)**: Single-threaded C++20 `Boost.Asio`/`Boost.Beast` HTTP/1.1 + SSE streaming proxy (`POST /v1/chat/completions`, `GET /healthz`), bounded WHATWG `SseFramer`, independent `RawHeaderBudget`, all 6 CLI size limits, deterministic zero-dependency Python raw-TCP Mock upstream, and CTest-integrated E2E + ASan/UBSan + OpenAI Python SDK verification are complete. Timeouts, client disconnect cancellation, admission control, and AC redaction are scheduled for Weeks 2–3 below.
 
 ## Planned Core Capabilities
 
@@ -63,6 +63,6 @@ ctest --preset release
 ## Roadmap
 
 - **Day 0 (Done)**: Repository skeleton, `DESIGN.md`, Week 1 spec, Homebrew/Ubuntu CMake presets, ASan/UBSan CI, toolchain smoke tests.
-- **Week 1 (`001-streaming-proxy`)**: Single-threaded `io_context` HTTP/1.1 SSE streaming proxy, hard size limits, Python Mock upstream with lockstep delivery & random TCP fragmentation tests, OpenAI Python SDK verification.
+- **Week 1 (`001-streaming-proxy`, Done)**: Single-threaded `io_context` HTTP/1.1 SSE streaming proxy, hard size limits, Python Mock upstream with lockstep delivery & random TCP fragmentation tests, OpenAI Python SDK verification.
 - **Week 2 (`002-lifecycle-backpressure`)**: Hardened request state machine, first-response / stream-idle / downstream-write timeouts with generation guards, client disconnect detection, idempotent cleanup, RPM + max in-flight admission control, automated fault injection suite.
 - **Week 3 (`003-ac-redaction-bench`)**: Cross-event AC redaction on JSON-unescaped `delta.content`, fixed vs state-aware holdback experiment, Python full-text differential testing, 4-group self-controlled benchmark report, Linux ASan/UBSan CI.

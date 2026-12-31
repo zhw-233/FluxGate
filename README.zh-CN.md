@@ -4,7 +4,7 @@
 
 **C++20 大模型流式接入网关与跨事件文本脱敏**
 
-> **当前项目状态 — Day 0 骨架基线**：仓库目前包含总设计文档、第 1 周规格说明书、CMake/Ninja/CI 构建与自动化检查体系，以及覆盖 C++20 协程 + Boost.Asio/Beast + `nlohmann::json` + GTest 的工具链冒烟测试。代理数据面、准入控制与流式 AC 脱敏按下方第 1~3 周路线推进。
+> **当前项目状态 — 第 1 周已完成（`001-streaming-proxy`）**：已完成单线程 C++20 `Boost.Asio`/`Boost.Beast` HTTP/1.1 + SSE 流式代理（`POST /v1/chat/completions`、`GET /healthz`）、有界 WHATWG `SseFramer`、独立 `RawHeaderBudget`、6 项 CLI 硬大小限制、零依赖 Python 原始 TCP Mock 上游，以及接入 CTest 的 E2E / ASan+UBSan / OpenAI Python SDK 验证。超时控制、客户端断连取消、准入控制与流式 AC 脱敏按第 2~3 周路线推进。
 
 ## 规划核心能力
 
@@ -63,6 +63,6 @@ ctest --preset release
 ## 三周路线图
 
 - **Day 0（已完成）**：仓库初始化、`DESIGN.md`、第 1 周规格、Homebrew/Ubuntu CMake 预设、ASan/UBSan CI、工具链冒烟测试。
-- **第 1 周（`001-streaming-proxy`）**：单线程 `io_context` HTTP/1.1 SSE 流式代理、6 项硬大小限制、Python Mock 上游（步进握手流式证明与随机拆包）、OpenAI Python SDK 兼容验证。
+- **第 1 周（`001-streaming-proxy`，已完成）**：单线程 `io_context` HTTP/1.1 SSE 流式代理、6 项硬大小限制、Python Mock 上游（步进握手流式证明与随机拆包）、OpenAI Python SDK 兼容验证。
 - **第 2 周（`002-lifecycle-backpressure`）**：加固请求状态机、带代际校验的首响应/流空闲/下游写超时、客户端断连探测、幂等资源回收、RPM + 最大在途流准入控制、自动化故障注入套件。
 - **第 3 周（`003-ac-redaction-bench`）**：JSON 反转义后跨事件 AC 脱敏、固定 vs 状态感知滞留对比实验、Python 全量参考模型随机切分差分测试、4 组自对照压测报告、Linux ASan/UBSan CI。
