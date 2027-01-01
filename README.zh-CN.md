@@ -21,7 +21,7 @@ FluxGate 基于现代 C++20（`Boost.Asio`、`Boost.Beast`、`nlohmann::json`）
 
 - 架构总设、状态机、不变量与范围红线：[docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md)（[英文原版](docs/DESIGN.md)）
 - AI 与开发者工程护栏：[AGENTS.md](AGENTS.md)
-- 当前里程碑（第 2 周）：[specs/002-lifecycle-backpressure/spec.zh-CN.md](specs/002-lifecycle-backpressure/spec.zh-CN.md) 与 [tasks.zh-CN.md](specs/002-lifecycle-backpressure/tasks.zh-CN.md)（第 1 周已归档于 [specs/001-streaming-proxy/](specs/001-streaming-proxy/spec.zh-CN.md)）
+- 当前里程碑（第 3 周）：[specs/003-ac-redaction-bench/spec.zh-CN.md](specs/003-ac-redaction-bench/spec.zh-CN.md) 与 [tasks.zh-CN.md](specs/003-ac-redaction-bench/tasks.zh-CN.md)（第 1 周已归档于 [specs/001-streaming-proxy/](specs/001-streaming-proxy/spec.zh-CN.md)，第 2 周已归档于 [specs/002-lifecycle-backpressure/](specs/002-lifecycle-backpressure/spec.zh-CN.md)）
 
 ## 环境依赖
 

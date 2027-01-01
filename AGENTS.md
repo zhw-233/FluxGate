@@ -5,7 +5,7 @@ FluxGate is a **C++20 LLM Streaming Gateway & Cross-Event Text Redaction** proje
 ## 1. Before Editing Any Code
 
 1. Read `docs/DESIGN.md` for architecture, state machine invariants, and scope boundaries.
-2. Read the active milestone spec under `specs/` (currently `specs/002-lifecycle-backpressure/spec.md` and `tasks.md`).
+2. Read the active milestone spec under `specs/` (currently `specs/003-ac-redaction-bench/spec.md` and `tasks.md`).
 3. Keep changes proportional to the active task; do not invent speculative abstractions.
 4. Keep bilingual documentation and task checklists in sync: whenever modifying `README.md`, `docs/DESIGN.md`, or `specs/*/spec.md|tasks.md`, update the paired `*.zh-CN.md` file in the same change, and mark finished tasks `[x]` in both `tasks.md` and `tasks.zh-CN.md`.
 
