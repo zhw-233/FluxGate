@@ -5,8 +5,10 @@
 #include <chrono>
 #include <exception>
 #include <iostream>
+#include <stdexcept>
 #include <utility>
 
+#include "fluxgate/ac_redactor.hpp"
 #include "fluxgate/session.hpp"
 
 namespace fluxgate {
@@ -14,6 +16,18 @@ namespace asio = boost::asio;
 using asio::ip::tcp;
 
 namespace {
+
+std::shared_ptr<const AcAutomaton> compile_automaton(Config& config) {
+  // Consume the startup-only dictionary before storing the runtime config.
+  auto patterns = std::move(config.redact_patterns);
+  if (config.redact_mode == RedactMode::Off) {
+    return {};
+  }
+  if (!patterns || patterns->empty()) {
+    throw std::invalid_argument("redaction requires a nonempty dictionary");
+  }
+  return std::make_shared<const AcAutomaton>(*patterns);
+}
 
 bool is_resource_exhaustion(const boost::system::error_code& ec) noexcept {
   return ec == asio::error::no_descriptors ||
@@ -24,7 +38,8 @@ bool is_resource_exhaustion(const boost::system::error_code& ec) noexcept {
 }  // namespace
 
 Server::Server(asio::io_context& context, Config config)
-    : config_(std::move(config)),
+    : automaton_(compile_automaton(config)),
+      config_(std::move(config)),
       acceptor_(context),
       accept_backoff_(context),
       admission_(std::make_shared<AdmissionController>(config_)),
@@ -68,7 +83,7 @@ void Server::accept_next() {
       };
       auto resolver = std::make_shared<AsioEndpointResolver>(socket.get_executor());
       auto session = std::make_shared<Session>(std::move(socket), config_, admission_, stats_,
-                                               std::move(resolver), erase);
+                                               std::move(resolver), erase, automaton_);
       sessions_->insert(session);
       asio::co_spawn(acceptor_.get_executor(), session->run(),
                      [erase, session](std::exception_ptr error) {

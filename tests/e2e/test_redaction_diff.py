@@ -1567,6 +1567,30 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
             1,
         )
 
+    async def test_off_forwards_non_json_and_discards_incomplete_tail(self) -> None:
+        port, _, _, _ = await self.start_proxy_instance("--redact-mode", "off")
+        body = chat_body("custom_sse", frames=["data: not JSON\r\r", "data: incomplete"])
+        response = await exchange(port, request(port, body))
+        self.assert_stream_head(response.status, response.headers)
+        self.assertTrue(response.complete)
+        self.assertEqual(response.chunks, [b"data: not JSON\n\n"])
+
+    async def test_exact_cap_pending_cr_redacted_before_eof_flush(self) -> None:
+        frame = make_chunk_sse(content="passwordpas", eol="\r")
+        port, _, _, _ = await self.start_proxy_instance(
+            "--redact-mode", "state-aware", "--redact-word", "password",
+            "--max-sse-event-bytes", str(len(frame.encode())),
+        )
+        body = chat_body("custom_sse", frames=[frame])
+        response = await exchange(port, request(port, body))
+        self.assert_stream_head(response.status, response.headers)
+        self.assertTrue(response.complete)
+        content = [
+            json.loads(parse_single_sse_frame(chunk).data_payload)["choices"][0]["delta"]["content"]
+            for chunk in response.chunks
+        ]
+        self.assertEqual(content, ["***", "pas"])
+
     async def test_flush_ordering_empty_and_combined_finish_reason(self) -> None:
         for mode in ("fixed", "state-aware"):
             with self.subTest(mode=mode):
@@ -1716,6 +1740,10 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
         await poll_until(lambda: self.mock_control("stats"), lambda s: s["active_connections"] == 0)
 
         # 2) Active client cancellation midway through expanded multi-frame output.
+        # The unexpanded input fits in the mock's socket buffer. Hold it at the
+        # last content event so it cannot finish before the client disconnects.
+        cancel_frames: list[Any] = list(expanded_frames)
+        cancel_frames[-2] = {"text": expanded_frames[-2], "barrier": True}
         sock2 = await asyncio.to_thread(RawBlockingSocket, port, rcvbuf=4096)
         try:
             req_cancel = request(
@@ -1723,7 +1751,8 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                 chat_body(
                     "custom_sse",
                     stream_id="redact-slow-cancel",
-                    frames=expanded_frames,
+                    gate_id="redact-slow-cancel",
+                    frames=cancel_frames,
                     write_high_water=16384,
                 ),
             )
@@ -1732,6 +1761,8 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
             self.assert_stream_head(status2, headers2)
             first_ch2 = await asyncio.to_thread(sock2.read_chunk, timeout=3.0)
             self.assertIsNotNone(first_ch2)
+            first_delta = json.loads(parse_single_sse_frame(first_ch2).data_payload)["choices"][0]["delta"]
+            self.assertRegex(first_delta["content"], r"^R+$")
         finally:
             sock2.close()
 
@@ -1740,6 +1771,9 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
             lambda d: d["aborted_at_monotonic"] is not None,
             timeout=3.0,
         )
+        gate = await self.mock_control("custom/status?id=redact-slow-cancel")
+        self.assertTrue(gate["abandoned"])
+        self.assertFalse(gate["timed_out"])
         final = await poll_until(
             lambda: self.proxy_stats(port),
             lambda s: s["in_flight"] == 0
@@ -1748,6 +1782,12 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
             timeout=3.0,
         )
         self.assertEqual(final["open_fds"], baseline_fds)
+        self.assertEqual(final["close_reasons"]["downstream_write_timeout"], before_wt + 1)
+        self.assertEqual(
+            sum(final["close_reasons"][reason] - baseline["close_reasons"][reason]
+                for reason in ("client_disconnected", "downstream_error")),
+            1,
+        )
 
     async def test_openai_python_sdk_redaction_e2e(self) -> None:
         try:

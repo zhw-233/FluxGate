@@ -26,6 +26,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -59,6 +60,32 @@ static_assert(!std::is_copy_constructible_v<AdmissionController>);
 static_assert(!std::is_copy_assignable_v<AdmissionController>);
 static_assert(!std::is_move_constructible_v<AdmissionController>);
 static_assert(!std::is_move_assignable_v<AdmissionController>);
+
+TEST(ServerTest, CompilesRedactionDictionaryAtStartupAndReleasesRawPatterns) {
+  asio::io_context io{1};
+  Config config;
+  config.listen_port = 0;
+  config.redact_mode = RedactMode::StateAware;
+  EXPECT_THROW(Server(io, config), std::invalid_argument);
+  config.redact_patterns = std::make_shared<const std::vector<std::string>>();
+  EXPECT_THROW(Server(io, config), std::invalid_argument);
+  // A nonempty dictionary must also pass AcAutomaton's pattern validation.
+  config.redact_patterns = std::make_shared<const std::vector<std::string>>(1, "");
+  EXPECT_THROW(Server(io, config), std::invalid_argument);
+
+  config.redact_patterns = std::make_shared<const std::vector<std::string>>(1, "password");
+  const std::weak_ptr raw = config.redact_patterns;
+  Server server(io, std::move(config));
+  EXPECT_TRUE(raw.expired());
+}
+
+TEST(ServerTest, OffSkipsDictionaryCompilation) {
+  asio::io_context io{1};
+  Config config;
+  config.listen_port = 0;
+  config.redact_patterns = std::make_shared<const std::vector<std::string>>(1, "");
+  EXPECT_NO_THROW(Server(io, config));
+}
 
 std::size_t independent_open_fd_count() {
 #if defined(__APPLE__)
@@ -335,6 +362,17 @@ class SessionTest : public testing::Test {
     EXPECT_EQ(ec, asio::error::eof);
   }
 };
+
+TEST_F(SessionTest, RedactionRequiresAutomatonBeforeCountingConnection) {
+  admission = std::make_shared<AdmissionController>(config);
+  for (auto mode : {RedactMode::Fixed, RedactMode::StateAware}) {
+    config.redact_mode = mode;
+    tcp::socket socket(io);
+    const auto before = stats->to_json(*admission);
+    EXPECT_THROW(Session(std::move(socket), config, admission, stats), std::invalid_argument);
+    EXPECT_EQ(stats->to_json(*admission), before);
+  }
+}
 
 TEST_F(SessionTest, GatewayTimeoutClosesBeforeDelayedResolverCompletes) {
   auto delayed = std::make_shared<DelayedResolver>();

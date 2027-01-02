@@ -20,13 +20,16 @@
 
 namespace fluxgate {
 
+class AcAutomaton;
+
 class Session : public std::enable_shared_from_this<Session> {
  public:
   using OnClose = std::function<void(const std::shared_ptr<Session>&)>;
 
   Session(boost::asio::ip::tcp::socket downstream, const Config& config,
           std::shared_ptr<AdmissionController> admission, std::shared_ptr<GatewayStats> stats,
-          std::shared_ptr<EndpointResolver> resolver = {}, OnClose on_close = {});
+          std::shared_ptr<EndpointResolver> resolver = {}, OnClose on_close = {},
+          std::shared_ptr<const AcAutomaton> automaton = {});
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
   Session(Session&&) = delete;
@@ -96,6 +99,7 @@ class Session : public std::enable_shared_from_this<Session> {
   void close_once(std::optional<CloseReason> reason) noexcept;
 
   const Config config_;
+  const std::shared_ptr<const AcAutomaton> automaton_;
   boost::asio::ip::tcp::socket downstream_;
   boost::asio::ip::tcp::socket upstream_;
   const std::shared_ptr<AdmissionController> admission_;

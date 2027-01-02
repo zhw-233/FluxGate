@@ -10,6 +10,7 @@
 
 namespace fluxgate {
 
+class AcAutomaton;
 class AdmissionController;
 class GatewayStats;
 class Session;
@@ -28,6 +29,7 @@ class Server {
  private:
   void accept_next();
 
+  const std::shared_ptr<const AcAutomaton> automaton_;
   const Config config_;
   boost::asio::ip::tcp::acceptor acceptor_;
   boost::asio::steady_timer accept_backoff_;

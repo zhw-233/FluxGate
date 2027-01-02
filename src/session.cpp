@@ -22,6 +22,7 @@
 
 #include "fluxgate/header_budget.hpp"
 #include "fluxgate/sse_framer.hpp"
+#include "fluxgate/sse_redactor.hpp"
 
 namespace fluxgate {
 namespace asio = boost::asio;
@@ -291,8 +292,9 @@ asio::awaitable<std::string_view> Session::read_slice(ResponseParser& parser, st
 Session::Session(tcp::socket downstream, const Config& config,
                  std::shared_ptr<AdmissionController> admission,
                  std::shared_ptr<GatewayStats> stats, std::shared_ptr<EndpointResolver> resolver,
-                 OnClose on_close)
+                 OnClose on_close, std::shared_ptr<const AcAutomaton> automaton)
     : config_(config),
+      automaton_(std::move(automaton)),
       downstream_(std::move(downstream)),
       upstream_(downstream_.get_executor()),
       admission_(std::move(admission)),
@@ -302,6 +304,9 @@ Session::Session(tcp::socket downstream, const Config& config,
       on_close_(std::move(on_close)),
       timer_(downstream_.get_executor()),
       upstream_buf_(config_.max_upstream_header_bytes + http_read_size) {
+  if (config_.redact_mode != RedactMode::Off && !automaton_) {
+    throw std::invalid_argument("redaction requires a compiled automaton");
+  }
   error_code ignored;
   downstream_.set_option(tcp::no_delay(true), ignored);
   stats_->connection_opened();
@@ -776,6 +781,12 @@ asio::awaitable<void> Session::stream(ResponseParser& parser) {
   state_ = State::Streaming;
 
   SseFramer framer(config_.max_sse_event_bytes);
+  std::optional<SseJsonRedactor> redactor;
+  if (config_.redact_mode != RedactMode::Off) {
+    redactor.emplace(automaton_, config_.redact_mode, config_.redact_replacement,
+                     config_.max_sse_event_bytes);
+  }
+  std::string outbound_frame;
   std::string chunk(config_.max_read_chunk_bytes, '\0');
   std::string_view remaining;
   while (!closed_) {
@@ -797,30 +808,59 @@ asio::awaitable<void> Session::stream(ResponseParser& parser) {
     }
     const auto result = remaining.empty() ? framer.finish() : framer.feed(remaining);
     remaining.remove_prefix(result.consumed_bytes);
-    switch (result.status) {
-      case SseFramer::Status::NeedMore:
-        break;
-      case SseFramer::Status::Event:
+    if (result.status == SseFramer::Status::NeedMore) {
+      continue;
+    }
+    if (result.status == SseFramer::Status::Overflow) {
+      close_once(CloseReason::EventOverflow);
+      co_return;
+    }
+
+    if (redactor) {
+      if (result.status == SseFramer::Status::Event) {
+        // finish() can resolve an exact-cap CR into one last event before EOF.
+        redactor->feed_event(result.event);
+      } else {
+        // Incomplete becomes a sticky RedactionError without flushing held text.
+        redactor->finish_stream(result.status);
+      }
+      using Status = SseJsonRedactor::Status;
+      auto status = redactor->next_frame(outbound_frame);
+      while (status == Status::Frame) {
         start_write_timer();
-        co_await asio::async_write(downstream_, http::make_chunk(asio::buffer(result.event)),
+        co_await asio::async_write(downstream_, http::make_chunk(asio::buffer(outbound_frame)),
                                    asio::redirect_error(use_awaitable, ec));
         if (!finish_write(ec)) {
           co_return;
         }
-        break;
-      case SseFramer::Status::Overflow:
-        close_once(CloseReason::EventOverflow);
+        status = redactor->next_frame(outbound_frame);
+      }
+      if (status == Status::NeedMore) {
+        continue;
+      }
+      if (status != Status::Done) {
+        close_once(status == Status::EventOverflow ? CloseReason::EventOverflow
+                                                   : CloseReason::RedactionError);
         co_return;
-      case SseFramer::Status::Complete:
-      case SseFramer::Status::Incomplete:
-        start_write_timer();
-        co_await asio::async_write(downstream_, http::make_chunk_last(),
-                                   asio::redirect_error(use_awaitable, ec));
-        if (finish_write(ec)) {
-          close_once(CloseReason::NormalCompletion);
-        }
+      }
+    } else if (result.status == SseFramer::Status::Event) {
+      start_write_timer();
+      co_await asio::async_write(downstream_, http::make_chunk(asio::buffer(result.event)),
+                                 asio::redirect_error(use_awaitable, ec));
+      if (!finish_write(ec)) {
         co_return;
+      }
+      continue;
     }
+
+    // Redaction reached Done, or pass-through reached Complete or Incomplete.
+    start_write_timer();
+    co_await asio::async_write(downstream_, http::make_chunk_last(),
+                               asio::redirect_error(use_awaitable, ec));
+    if (finish_write(ec)) {
+      close_once(CloseReason::NormalCompletion);
+    }
+    co_return;
   }
 }
 
