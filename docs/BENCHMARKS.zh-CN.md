@@ -12,8 +12,8 @@
 
 | 项目 | 配置与实测值 |
 |---|---|
-| **采样时间（UTC）** | `2027-01-02T08:35:24Z`（带节奏）/ `2027-01-02T08:35:34Z`（零间隔对照） |
-| **Git 提交** | `d6806ec641d4cf4570fd733216b1818f2332190f`（`git_dirty: false`） |
+| **采样时间（UTC）** | `2027-01-02T09:37:07Z`（带节奏）/ `2027-01-02T09:37:34Z`（零间隔对照） |
+| **Git 提交** | `3ffe0093e2bc19bb1b544f29d74b6c6471a2507d`（`git_dirty: false`） |
 | **构建配置与编译选项** | `Release`（`-O3 -DNDEBUG`，单线程 `asio::io_context`） |
 | **编译器** | `Apple clang version 21.0.0 (clang-2100.1.1.101)` |
 | **操作系统 / 架构** | `macOS-27.2.1-arm64-arm-64bit-Mach-O`（`arm64`） |
@@ -48,7 +48,7 @@ python3 -B tools/bench/run_bench.py \
   - `clean` 负载：确定性纯小写文本，**0** 次词典命中（隔离长词典下正常流量上的滞留延迟）。
   - `pattern_rich` 负载：与 `clean` 保持完全相同的事件数与逐事件字节长度，尝试每 `8` 条事件跨事件边界插入敏感词（`pattern_every_attempted = 8`）；在 `seed = 20270301` 下实际成功无重叠嵌入 **6** 处跨事件命中（边界 8、24、32、40、48、56；边界 16 因前一条 64 字节模式防重叠保护而被跳过）。
 - **第 4 组控制变量**（独立全新 `--redact-mode state-aware` 进程，`warmup = 0` 以在无业务流量前采集精确空闲 `open_fds` 与 `baseline_rss_kib`，`interval_ms = 0.0`）：
-  - 阶段 4A（慢消费者）：在独立的 16 线程 `ThreadPoolExecutor`（`slow_concurrency = 16`）中并发运行 `16` 条阻塞套接字（`SO_RCVBUF = 4096`），首帧后暂停 `150 ms`、此后每 4 块暂停 `5 ms` 慢速消费与第 1–3 组相同的 `64 × 8 B` `pattern_rich` 负载（验证 16 路并发在途 `peak_in_flight = 16` 下的实时 RSS 与 FD 回收；需说明 `64 × 8 B` 原始文本负载可被内核套接字缓冲吸收，因此持续多 MiB 上游 TCP 背压停滞与无损恢复由 `e2e_redaction_diff::test_redaction_backpressure_stall_and_resume_with_oracle` 在 `2,048 × 1 KiB` 负载上独立实证）。
+  - 阶段 4A（慢消费者）：在独立的 16 线程 `ThreadPoolExecutor`（`slow_concurrency = 16`）中并发运行 `16` 条阻塞套接字（`SO_RCVBUF = 4096`），首帧后暂停 `150 ms`、此后每 4 块暂停 `5 ms` 慢速消费与第 1–3 组相同的 `64 × 8 B` `pattern_rich` 负载（验证 16 路并发在途 `peak_in_flight = 16` 下的实时 RSS 与 FD 回收；需说明 `64 × 8 B` 原始文本负载可被内核套接字缓冲吸收，因此持续多 MiB 上游 TCP 背压停滞与无损恢复由 `e2e_redaction_diff::test_redaction_backpressure_stall_and_resume_with_oracle` 在 `4,096 × 1 KiB` 且显式限定 `SO_SNDBUF = 16,384` 的负载上独立实证）。
   - 阶段 4B（主动取消）：`48` 次并发取消（`cancel_concurrency = 8`），每条携带唯一 `stream_id`（`bench_stream` `clean`，`stall_after_events = 2`、`stall_ms = 10000`），收到首条非空内容后立即关闭客户端套接字。
   - 独立 RSS 采样线程：专用操作系统线程独立于 `asyncio` 事件循环与慢消费者线程池按 `25.0 ms` 请求周期轮询实时 RSS，并记录实测采样间隔。
 - **各组校验范围说明**：
@@ -65,20 +65,20 @@ python3 -B tools/bench/run_bench.py \
 
 | 分组 | 负载 | 完成数 | 失败率 | TTFT P50 (ms) | TTFT P95 (ms) | TTFT P99 (ms) | E2E P50 (ms) | E2E P95 (ms) | E2E P99 (ms) | 吞吐 (req/s) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **第 1 组** — Client 直连 Mock | `clean` | 120/120 | 0.00% | 1.097 | 2.152 | 2.370 | 137.080 | 170.179 | 171.901 | 103.3 |
-| **第 2 组** — FluxGate（`--redact-mode off`） | `clean` | 120/120 | 0.00% | 1.734 | 2.738 | 2.867 | 136.845 | 148.398 | 149.506 | 106.4 |
-| **第 3A 组** — FluxGate（`--redact-mode fixed`，`L-1=63B`） | `clean` | 120/120 | 0.00% | **15.863** | 17.177 | 17.195 | 137.622 | 141.849 | 143.070 | 107.0 |
-| **第 3B 组** — FluxGate（`--redact-mode state-aware`） | `clean` | 120/120 | 0.00% | **1.931** | 4.205 | 4.355 | 138.708 | 143.009 | 144.266 | 105.8 |
-| **第 1 组** — Client 直连 Mock | `pattern_rich` | 120/120 | 0.00% | 1.215 | 2.135 | 2.333 | 136.129 | 139.784 | 140.332 | 108.2 |
-| **第 2 组** — FluxGate（`--redact-mode off`） | `pattern_rich` | 120/120 | 0.00% | 1.554 | 2.671 | 3.528 | 137.115 | 141.417 | 141.687 | 107.4 |
-| **第 3A 组** — FluxGate（`--redact-mode fixed`，`L-1=63B`） | `pattern_rich` | 120/120 | 0.00% | **15.968** | 16.926 | 17.344 | 138.470 | 143.720 | 144.088 | 105.8 |
-| **第 3B 组** — FluxGate（`--redact-mode state-aware`） | `pattern_rich` | 120/120 | 0.00% | **1.969** | 2.905 | 3.429 | 141.023 | 145.999 | 146.316 | 104.7 |
+| **第 1 组** — Client 直连 Mock | `clean` | 120/120 | 0.00% | 1.292 | 1.978 | 1.996 | 142.925 | 154.124 | 154.297 | 101.2 |
+| **第 2 组** — FluxGate（`--redact-mode off`） | `clean` | 120/120 | 0.00% | 2.263 | 2.776 | 3.364 | 143.346 | 150.300 | 152.648 | 101.9 |
+| **第 3A 组** — FluxGate（`--redact-mode fixed`，`L-1=63B`） | `clean` | 120/120 | 0.00% | **17.313** | 18.617 | 18.782 | 144.238 | 156.070 | 156.523 | 101.2 |
+| **第 3B 组** — FluxGate（`--redact-mode state-aware`） | `clean` | 120/120 | 0.00% | **2.482** | 2.901 | 3.092 | 143.513 | 157.579 | 158.276 | 100.6 |
+| **第 1 组** — Client 直连 Mock | `pattern_rich` | 120/120 | 0.00% | 1.292 | 2.027 | 2.146 | 145.721 | 154.040 | 154.543 | 100.0 |
+| **第 2 组** — FluxGate（`--redact-mode off`） | `pattern_rich` | 120/120 | 0.00% | 2.277 | 3.624 | 3.664 | 142.577 | 157.604 | 158.580 | 102.0 |
+| **第 3A 组** — FluxGate（`--redact-mode fixed`，`L-1=63B`） | `pattern_rich` | 120/120 | 0.00% | **17.134** | 19.778 | 22.103 | 147.748 | 157.051 | 157.523 | 98.7 |
+| **第 3B 组** — FluxGate（`--redact-mode state-aware`） | `pattern_rich` | 120/120 | 0.00% | **1.796** | 2.998 | 3.265 | 146.783 | 155.206 | 157.497 | 99.5 |
 
 **核心观察（第 1–3 组）**：
-- **纯代理转发开销（第 2 组 vs 第 1 组）**：TTFT P50 增量仅 `+0.637 ms`（`clean`）/ `+0.339 ms`（`pattern_rich`），240 条实测流 `0.00%` 失败（含 32 条预热共计 `normal_completion = 272`）。
+- **纯代理转发开销（第 2 组 vs 第 1 组）**：TTFT P50 增量仅 `+0.971 ms`（`clean`）/ `+0.985 ms`（`pattern_rich`），240 条实测流 `0.00%` 失败（含 32 条预热共计 `normal_completion = 272`）。
 - **固定滞留 vs 状态感知最小滞留（第 3A 组 vs 第 3B 组）**：
-  - `fixed`（`L - 1 = 63 B`）在每事件 8 字节、`2.0 ms/事件` 下必须扣留前 7 条事件（`56 B < 63 B`），直到第 8 条事件到达（`64 B`）才能释放首字节，相比透传引入 **`+14.129 ms`**（`clean`）/ **`+14.414 ms`**（`pattern_rich`）的 TTFT P50 惩罚。
-  - `state-aware`（`hold_depth[u]`）在无前缀命中时 `hold_depth == 0`，第 1 条事件即刻释放，相比透传仅增加 **`+0.197 ms`**（`clean`）/ **`+0.415 ms`**（`pattern_rich`），消除了固定滞留**相对透传的额外 TTFT 增量的 98.61%**（`clean`）/ **97.12%**（`pattern_rich`）（**总 TTFT** 分别降低 **87.83%** / **87.67%**），同时脱敏结果与 `fixed` 及 Python 参考模型逐字节完全一致。
+  - `fixed`（`L - 1 = 63 B`）在每事件 8 字节、`2.0 ms/事件` 下必须扣留前 7 条事件（`56 B < 63 B`），直到第 8 条事件到达（`64 B`）才能释放首字节，相比透传引入 **`+15.050 ms`**（`clean`）/ **`+14.857 ms`**（`pattern_rich`）的 TTFT P50 惩罚。
+  - `state-aware`（`hold_depth[u]`）在无前缀命中时 `hold_depth == 0`，第 1 条事件即刻释放：在 `clean` 负载下相比透传仅增加 **`+0.219 ms`**，消除了固定滞留**相对透传的额外 TTFT 增量的 98.54%**（**总 TTFT** 降低 **85.66%**）；在 `pattern_rich` 负载下 TTFT P50 为 `1.796 ms`（较透传 `-0.481 ms`，处于同机环回亚毫秒调度波动范围内，完全消除了 `+14.857 ms` 的固定滞留惩罚，**总 TTFT** 降低 **89.52%**），同时脱敏结果与 `fixed` 及 Python 参考模型逐字节完全一致。
 
 ### 第 4 组：慢消费者与客户端主动取消（开启 `state-aware` 脱敏）
 
@@ -86,8 +86,8 @@ python3 -B tools/bench/run_bench.py \
 |---|---|
 | **慢消费者完成情况** | `16 / 16` 全部完成（失败率 `0.00%`；`close_reasons.normal_completion = 16`，完整终结与 Oracle 校验通过） |
 | **主动取消上游中止记录** | `48 / 48` 全部精准中止（失败率 `0.00%`；`close_reasons.client_disconnected = 48`，错误关闭原因为 0） |
-| **取消清理耗时（客户端断开 → Mock 感知中止）** | P50 = `0.936 ms`，P95 = `1.352 ms`，P99 = `1.468 ms`，max = `1.468 ms`（min `0.416 ms`，mean `0.961 ms`） |
-| **FluxGate 实时 RSS**（macOS `ps -o rss=`，独立采样线程，请求周期 `25.0 ms`，实测均值 `25.066 ms` [min `21.965`, max `28.931`]，共 `13` 次） | 基线 = `2,784 KiB`（~2.72 MiB），采样峰值 = `3,904 KiB`（~3.81 MiB），结束 = `3,904 KiB`，`VmHWM` = macOS 无此字段（Linux 通过 `/proc/<pid>/status` 上报） |
+| **取消清理耗时（客户端断开 → Mock 感知中止）** | P50 = `0.904 ms`，P95 = `1.268 ms`，P99 = `1.300 ms`，max = `1.300 ms`（min `0.335 ms`，mean `0.885 ms`） |
+| **FluxGate 实时 RSS**（macOS `ps -o rss=`，独立采样线程，请求周期 `25.0 ms`，实测均值 `25.292 ms` [min `20.957`, max `33.077`]，共 `13` 次） | 基线 = `2,800 KiB`（~2.73 MiB），采样峰值 = `3,952 KiB`（~3.86 MiB），结束 = `3,952 KiB`，`VmHWM` = macOS 无此字段（Linux 通过 `/proc/<pid>/status` 上报） |
 | **文件描述符恢复（`GET /stats`）** | 空闲基线 `open_fds = 10`，运行后 `open_fds = 10`（精确回落至基线：`true`） |
 | **并发槽位与连接回收** | `peak_in_flight = 16`（16 条慢消费者完全并发在途），运行后 `in_flight = 0`，`active_connections = 1`（查询 `/stats` 自身） |
 | **配置的每连接缓冲上限** | `max_request_header_bytes = 16,384`，`max_request_body_bytes = 1,048,576`，`max_upstream_header_bytes = 16,384`，`max_error_body_bytes = 65,536`，`max_read_chunk_bytes = 8,192`，`max_sse_event_bytes = 65,536`，`max_in_flight = 64` |
@@ -100,16 +100,16 @@ python3 -B tools/bench/run_bench.py \
 
 | 分组 | 负载 | 完成数 | 失败率 | TTFT P50 (ms) | E2E P50 (ms) | E2E P99 (ms) | 吞吐 (req/s) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **第 1 组** — Client 直连 Mock | `clean` | 200/200 | 0.00% | 3.386 | 3.544 | 5.690 | 2,110.9 |
-| **第 2 组** — FluxGate（`off`） | `clean` | 200/200 | 0.00% | 5.146 | 5.344 | 7.292 | 2,112.5 |
-| **第 3A 组** — FluxGate（`fixed`） | `clean` | 200/200 | 0.00% | 2.238 | 6.229 | 9.516 | 1,960.3 |
-| **第 3B 组** — FluxGate（`state-aware`） | `clean` | 200/200 | 0.00% | 2.343 | 6.610 | 10.146 | 1,895.0 |
-| **第 1 组** — Client 直连 Mock | `pattern_rich` | 200/200 | 0.00% | 3.892 | 4.057 | 5.572 | 2,097.2 |
-| **第 2 组** — FluxGate（`off`） | `pattern_rich` | 200/200 | 0.00% | 5.068 | 5.425 | 18.641 | 1,874.0 |
-| **第 3A 组** — FluxGate（`fixed`） | `pattern_rich` | 200/200 | 0.00% | 2.551 | 5.028 | 7.956 | 2,224.6 |
-| **第 3B 组** — FluxGate（`state-aware`） | `pattern_rich` | 200/200 | 0.00% | 2.527 | 5.328 | 8.451 | 2,124.9 |
+| **第 1 组** — Client 直连 Mock | `clean` | 200/200 | 0.00% | 4.040 | 6.114 | 7.046 | 2,078.0 |
+| **第 2 组** — FluxGate（`off`） | `clean` | 200/200 | 0.00% | 4.893 | 5.622 | 7.232 | 2,132.3 |
+| **第 3A 组** — FluxGate（`fixed`） | `clean` | 200/200 | 0.00% | 2.197 | 6.443 | 9.492 | 1,930.4 |
+| **第 3B 组** — FluxGate（`state-aware`） | `clean` | 200/200 | 0.00% | 2.242 | 6.610 | 10.149 | 1,866.4 |
+| **第 1 组** — Client 直连 Mock | `pattern_rich` | 200/200 | 0.00% | 4.132 | 5.892 | 6.890 | 2,077.3 |
+| **第 2 组** — FluxGate（`off`） | `pattern_rich` | 200/200 | 0.00% | 4.997 | 5.729 | 6.887 | 2,146.7 |
+| **第 3A 组** — FluxGate（`fixed`） | `pattern_rich` | 200/200 | 0.00% | 2.435 | 5.216 | 8.333 | 2,156.8 |
+| **第 3B 组** — FluxGate（`state-aware`） | `pattern_rich` | 200/200 | 0.00% | 2.431 | 5.404 | 8.320 | 2,089.1 |
 
-对照运行中的第 4 组结果一致：`16/16` 慢消费者完成、`48/48` 主动取消中止（`client_disconnected = 48`，P50 = `0.821 ms`、P95 = `1.042 ms`、P99 = `1.400 ms`）、实时 RSS `2,800 KiB → 3,984 KiB`（实测采样均值 `25.006 ms`，共 13 次）、`peak_in_flight = 16`、`open_fds` 精确回落（`10 → 10`）。
+对照运行中的第 4 组结果一致：`16/16` 慢消费者完成、`48/48` 主动取消中止（`client_disconnected = 48`，P50 = `0.821 ms`、P95 = `1.162 ms`、P99 = `3.116 ms`）、实时 RSS `2,816 KiB → 3,952 KiB`（实测采样均值 `25.053 ms`，共 14 次）、`peak_in_flight = 16`、`open_fds` 精确回落（`10 → 10`）。
 
 ---
 
