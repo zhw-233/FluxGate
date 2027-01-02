@@ -187,13 +187,15 @@ def parse_sse_wire_stream(body: bytes, *, allow_incomplete_tail: bool = False) -
     normalized = work.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     parts = normalized.split(b"\n\n")
     tail = parts.pop()
-    if tail and not allow_incomplete_tail:
+    # Allow extra trailing idle blank lines (`\n\n\n`) per WHATWG SSE, while rejecting non-empty partial events.
+    if tail.strip(b"\n") and not allow_incomplete_tail:
         raise ValueError(f"unterminated trailing SSE bytes: {tail!r}")
     events: list[ParsedSseEvent] = []
     for idx, part in enumerate(parts):
-        if not part:
+        stripped = part.lstrip(b"\n")
+        if not stripped:
             continue
-        frame_bytes = part + b"\n\n"
+        frame_bytes = stripped + b"\n\n"
         events.append(parse_single_sse_frame(frame_bytes, strip_bom=(first and idx == 0)))
     return events
 
@@ -339,11 +341,15 @@ async def require_eof(reader: asyncio.StreamReader) -> None:
         raise ValueError("trailing bytes after HTTP message")
 
 
-async def read_chunk(reader: asyncio.StreamReader) -> bytes | None:
-    """Return payload, b'' for exact 0 CRLF CRLF + EOF, or None for early EOF."""
+async def _read_chunk_with_partial(reader: asyncio.StreamReader) -> tuple[bytes | None, bytes]:
+    """Return (payload, b'') for a complete chunk, (b'', b'') for canonical 0 CRLF CRLF + EOF,
+    or (None, partial_bytes) on early EOF so partial leaked payloads are never discarded.
+    """
     line = await reader.readline()
     if not line:
-        return None
+        return None, b""
+    if not line.endswith(b"\r\n"):
+        return None, line
     if not re.fullmatch(rb"[0-9a-fA-F]+\r\n", line):
         raise ValueError(f"invalid chunk size: {line!r}")
     size = int(line, 16)
@@ -351,12 +357,22 @@ async def read_chunk(reader: asyncio.StreamReader) -> bytes | None:
         raise ValueError("noncanonical final chunk")
     try:
         data = await reader.readexactly(size)
-        if await reader.readexactly(2) != b"\r\n":
-            raise ValueError("missing chunk CRLF")
-    except asyncio.IncompleteReadError:
-        return None
+    except asyncio.IncompleteReadError as exc:
+        return None, exc.partial
+    try:
+        crlf = await reader.readexactly(2)
+    except asyncio.IncompleteReadError as exc:
+        return None, data + exc.partial
+    if crlf != b"\r\n":
+        raise ValueError("missing chunk CRLF")
     if size == 0:
         await require_eof(reader)
+    return data, b""
+
+
+async def read_chunk(reader: asyncio.StreamReader) -> bytes | None:
+    """Return payload, b'' for exact 0 CRLF CRLF + EOF, or None for early EOF."""
+    data, _ = await _read_chunk_with_partial(reader)
     return data
 
 
@@ -367,6 +383,7 @@ class Response:
     body: bytes
     chunks: list[bytes] | None = None
     complete: bool = True
+    partial_tail: bytes = b""
 
 
 async def read_response(reader: asyncio.StreamReader) -> Response:
@@ -376,9 +393,18 @@ async def read_response(reader: asyncio.StreamReader) -> Response:
             raise ValueError("unsupported Transfer-Encoding")
         chunks: list[bytes] = []
         while True:
-            chunk = await read_chunk(reader)
-            if not chunk:
-                return Response(status, headers, b"".join(chunks), chunks, chunk == b"")
+            chunk, partial = await _read_chunk_with_partial(reader)
+            if chunk is None:
+                return Response(
+                    status,
+                    headers,
+                    b"".join(chunks) + partial,
+                    chunks,
+                    False,
+                    partial,
+                )
+            if chunk == b"":
+                return Response(status, headers, b"".join(chunks), chunks, True, b"")
             chunks.append(chunk)
     if "content-length" in headers:
         length = headers["content-length"]
@@ -815,6 +841,87 @@ class RedactionHelperTests(unittest.TestCase):
             parse_sse_wire_stream(b"data: incomplete")
         with self.assertRaises(UnicodeDecodeError):
             parse_single_sse_frame(b"data: \xff\n\n")
+        # Trailing idle blank lines are valid per WHATWG SSE.
+        trailing_blank = parse_sse_wire_stream(b"data: [DONE]\n\n\n")
+        self.assertEqual(len(trailing_blank), 1)
+        self.assertEqual(trailing_blank[0].data_payload, "[DONE]")
+
+    def test_read_response_retains_incomplete_chunk_payload(self) -> None:
+        """Regression for B3: partial HTTP chunk payloads before EOF must remain in response.body."""
+        ok_ev = b'data: {"choices":[{"index":0,"delta":{"content":"ok-"},"finish_reason":null}]}\n\n'
+        leak_ev = b'data: {"choices":[{"index":0,"delta":{"content":"pass"},"finish_reason":null}]}\n\n'
+        wire = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream; charset=utf-8\r\n"
+            b"Cache-Control: no-cache\r\n"
+            b"Connection: close\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            + f"{len(ok_ev):x}\r\n".encode("ascii")
+            + ok_ev
+            + b"\r\n"
+            + f"{len(leak_ev):x}\r\n".encode("ascii")
+            + leak_ev
+            # Deliberately omit trailing chunk CRLF before EOF!
+        )
+
+        async def run() -> Response:
+            reader = asyncio.StreamReader()
+            reader.feed_data(wire)
+            reader.feed_eof()
+            return await read_response(reader)
+
+        resp = asyncio.run(run())
+        self.assertFalse(resp.complete)
+        self.assertEqual(resp.partial_tail, leak_ev)
+        self.assertIn(b"pass", resp.body)
+
+    def test_verifier_rejects_swapped_finish_and_usage_order(self) -> None:
+        """Regression for B4: verifier must enforce StreamingContent -> Finished -> UsageSeen -> DoneSeen."""
+        c0 = make_chunk_sse(content="hi").encode("utf-8")
+        fin = make_chunk_sse(finish_reason="stop").encode("utf-8")
+        usg = make_usage_sse().encode("utf-8")
+        case = FuzzStreamCase(
+            seed=1017,
+            frames=[],
+            prefix_hex=None,
+            full_text="hi",
+            expect_role=False,
+            expect_finish=True,
+            expect_usage=True,
+            expect_done=True,
+            expected_comment_only_count=0,
+            expected_metadata_only_count=0,
+            expected_event_names=[],
+            expected_ids=[],
+            expected_retries=[],
+            fragment=False,
+            min_chunk=1,
+            max_chunk=7,
+        )
+        headers = {
+            "content-type": SSE_TYPE,
+            "cache-control": "no-cache",
+            "connection": "close",
+            "transfer-encoding": "chunked",
+        }
+        good_chunks = [c0, fin, usg, DONE_EVENT]
+        bad_chunks = [c0, usg, fin, DONE_EVENT]  # usage BEFORE finish_reason!
+        dummy = RedactionDiffTests()
+        dummy.verify_redacted_stream_response(
+            Response(200, headers, b"".join(good_chunks), good_chunks, True),
+            case=case,
+            expected_text="hi",
+            max_sse_event_bytes=65536,
+            mode_label="unit-good",
+        )
+        with self.assertRaises(AssertionError):
+            dummy.verify_redacted_stream_response(
+                Response(200, headers, b"".join(bad_chunks), bad_chunks, True),
+                case=case,
+                expected_text="hi",
+                max_sse_event_bytes=65536,
+                mode_label="unit-swapped",
+            )
 
     def test_fuzz_generator_produces_valid_bounded_sse_json(self) -> None:
         profile_specs = [
@@ -963,6 +1070,7 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
 
         collected_text: list[str] = []
         seen_role = False
+        stream_state = "StreamingContent"  # StreamingContent -> Finished -> UsageSeen -> DoneSeen
         finish_count = 0
         usage_count = 0
         done_count = 0
@@ -988,12 +1096,13 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                 observed_retries.append(ev.retry)
 
             if ev.data_payload == "[DONE]":
-                self.assertEqual(done_count, 0, f"{ctx} duplicate [DONE]")
+                self.assertNotEqual(stream_state, "DoneSeen", f"{ctx} duplicate [DONE]")
+                stream_state = "DoneSeen"
                 done_count += 1
                 continue
 
             # No data event may appear after [DONE].
-            self.assertEqual(done_count, 0, f"{ctx} data event emitted after [DONE]")
+            self.assertNotEqual(stream_state, "DoneSeen", f"{ctx} data event emitted after [DONE]")
             obj = json.loads(ev.data_payload)
             self.assertIsInstance(obj, dict, f"{ctx} JSON payload must be object")
 
@@ -1007,20 +1116,42 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                     seen_role = True
                 content = delta.get("content")
                 if isinstance(content, str) and content != "":
-                    # Content MUST arrive strictly before finish_reason and usage!
-                    self.assertEqual(finish_count, 0, f"{ctx} content emitted after finish_reason")
-                    self.assertEqual(usage_count, 0, f"{ctx} content emitted after usage")
+                    # Content MUST arrive strictly in StreamingContent!
+                    self.assertEqual(
+                        stream_state,
+                        "StreamingContent",
+                        f"{ctx} content emitted in state {stream_state}",
+                    )
                     collected_text.append(content)
                 if finish_reason is not None:
-                    self.assertEqual(finish_count, 0, f"{ctx} duplicate finish_reason")
+                    # finish_reason MUST arrive strictly in StreamingContent (never after usage or duplicate finish)!
+                    self.assertEqual(
+                        stream_state,
+                        "StreamingContent",
+                        f"{ctx} finish_reason emitted in state {stream_state}",
+                    )
                     self.assertEqual(delta, {}, f"{ctx} terminal finish_reason frame must have delta={{}}")
                     finish_count += 1
-                if usage is not None:
-                    self.assertEqual(usage_count, 0, f"{ctx} duplicate usage")
+                    if usage is not None:
+                        usage_count += 1
+                        stream_state = "UsageSeen"
+                    else:
+                        stream_state = "Finished"
+                elif usage is not None:
+                    self.assertEqual(
+                        stream_state,
+                        "StreamingContent",
+                        f"{ctx} usage on non-finish choice frame in state {stream_state}",
+                    )
                     usage_count += 1
-            elif usage is not None:
-                self.assertEqual(usage_count, 0, f"{ctx} duplicate usage-only frame")
+            elif usage is not None and (choices is None or choices == []):
+                self.assertIn(
+                    stream_state,
+                    ("StreamingContent", "Finished"),
+                    f"{ctx} usage-only frame emitted in state {stream_state}",
+                )
                 usage_count += 1
+                stream_state = "UsageSeen"
             else:
                 self.fail(f"{ctx} unexpected emitted JSON object: {obj!r}")
 
@@ -1132,38 +1263,39 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                 )
                 for offset in range(prof["count"]):
                     seed = prof["seed_base"] + offset
-                    case = generate_fuzz_case(seed, prof["patterns"])
-                    expected_text = oracle_redact_text(
-                        case.full_text, prof["patterns"], prof["replacement"]
-                    )
-                    mock_params: dict[str, Any] = {
-                        "frames": case.frames,
-                        "fragment": case.fragment,
-                        "seed": seed,
-                        "min_chunk": case.min_chunk,
-                        "max_chunk": case.max_chunk,
-                    }
-                    if case.prefix_hex is not None:
-                        mock_params["prefix_hex"] = case.prefix_hex
-                    body = chat_body("custom_sse", **mock_params)
+                    with self.subTest(profile=prof["name"], seed=seed):
+                        case = generate_fuzz_case(seed, prof["patterns"])
+                        expected_text = oracle_redact_text(
+                            case.full_text, prof["patterns"], prof["replacement"]
+                        )
+                        mock_params: dict[str, Any] = {
+                            "frames": case.frames,
+                            "fragment": case.fragment,
+                            "seed": seed,
+                            "min_chunk": case.min_chunk,
+                            "max_chunk": case.max_chunk,
+                        }
+                        if case.prefix_hex is not None:
+                            mock_params["prefix_hex"] = case.prefix_hex
+                        body = chat_body("custom_sse", **mock_params)
 
-                    resp_fixed = await exchange(fixed_port, request(fixed_port, body), timeout=10.0)
-                    resp_aware = await exchange(aware_port, request(aware_port, body), timeout=10.0)
+                        resp_fixed = await exchange(fixed_port, request(fixed_port, body), timeout=10.0)
+                        resp_aware = await exchange(aware_port, request(aware_port, body), timeout=10.0)
 
-                    self.verify_redacted_stream_response(
-                        resp_fixed,
-                        case=case,
-                        expected_text=expected_text,
-                        max_sse_event_bytes=prof["max_sse_event_bytes"],
-                        mode_label=f"{prof['name']}/fixed",
-                    )
-                    self.verify_redacted_stream_response(
-                        resp_aware,
-                        case=case,
-                        expected_text=expected_text,
-                        max_sse_event_bytes=prof["max_sse_event_bytes"],
-                        mode_label=f"{prof['name']}/state-aware",
-                    )
+                        self.verify_redacted_stream_response(
+                            resp_fixed,
+                            case=case,
+                            expected_text=expected_text,
+                            max_sse_event_bytes=prof["max_sse_event_bytes"],
+                            mode_label=f"{prof['name']}/fixed",
+                        )
+                        self.verify_redacted_stream_response(
+                            resp_aware,
+                            case=case,
+                            expected_text=expected_text,
+                            max_sse_event_bytes=prof["max_sse_event_bytes"],
+                            mode_label=f"{prof['name']}/state-aware",
+                        )
                     total_cases += 1
 
             self.assertGreaterEqual(total_cases, 100)
@@ -1475,6 +1607,21 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                 [*safe_then_held, 'data: {"choices":[{"index":0,"delta":{"content":"tail"}'],
                 False,
             ),
+            (
+                "invalid_utf8_metadata_before_done",
+                [*safe_then_held, {"hex": b"id:\xff\ndata: [DONE]\n\n".hex()}],
+                False,
+            ),
+            (
+                "invalid_utf8_comment_only",
+                [*safe_then_held, {"hex": b":\xff\n\n".hex()}],
+                False,
+            ),
+            (
+                "invalid_utf8_metadata_only",
+                [*safe_then_held, {"hex": b"event: \xff\n\n".hex()}],
+                False,
+            ),
         ]
 
         for name, frames, allow_prior_done in adversarial_cases:
@@ -1487,8 +1634,19 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assert_stream_head(resp.status, resp.headers)
                 self.assertFalse(resp.complete, f"{name}: must abort without 0 CRLF CRLF")
+                # Check both raw bytes (including any partial HTTP chunk tail) AND concatenated decoded deltas!
                 self.assertNotIn(b"pass", resp.body, f"{name}: leaked held bytes 'pass'")
                 self.assertNotIn(b"smuggled", resp.body, f"{name}: leaked smuggled post-terminal bytes")
+                decoded_events = parse_sse_wire_stream(
+                    b"".join(resp.chunks or []), allow_incomplete_tail=True
+                )
+                decoded_text = "".join(
+                    json.loads(ev.data_payload)["choices"][0]["delta"].get("content", "")
+                    for ev in decoded_events
+                    if ev.data_payload and ev.data_payload != "[DONE]"
+                )
+                self.assertNotIn("pass", decoded_text, f"{name}: leaked held 'pass' across deltas")
+                self.assertNotIn("smuggled", decoded_text, f"{name}: leaked 'smuggled' across deltas")
                 if not allow_prior_done:
                     self.assertNotIn(b"[DONE]", resp.body, f"{name}: must not emit [DONE]")
 
@@ -1502,6 +1660,106 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                     after["close_reasons"]["redaction_error"] - before["close_reasons"]["redaction_error"],
                     1,
                     f"{name}: expected redaction_error delta == 1",
+                )
+
+    async def test_stream_start_bom_edge_cases(self) -> None:
+        """Regression for B1 & Antigravity Blocking #1: byte-0 BOM stripped before SSE framing."""
+        for mode in ("fixed", "state-aware"):
+            with self.subTest(mode=mode):
+                port, _, _, _ = await self.start_proxy_instance(
+                    "--redact-mode",
+                    mode,
+                    "--redact-word",
+                    "password",
+                    "--max-read-chunk-bytes",
+                    "1",
+                )
+
+                # (A) BOM + LF + valid content event + [DONE]: first event MUST NOT be dropped.
+                resp_a = await exchange(
+                    port,
+                    request(
+                        port,
+                        chat_body(
+                            "custom_sse",
+                            prefix_hex="efbbbf0a",
+                            frames=[make_chunk_sse(content="password"), "data: [DONE]\n\n"],
+                            fragment=True,
+                            min_chunk=1,
+                            max_chunk=2,
+                        ),
+                    ),
+                    timeout=5.0,
+                )
+                self.assert_stream_head(resp_a.status, resp_a.headers)
+                self.assertTrue(resp_a.complete)
+                evs_a = parse_sse_wire_stream(resp_a.body)
+                self.assertEqual(len(evs_a), 2)
+                self.assertEqual(
+                    json.loads(evs_a[0].data_payload)["choices"][0]["delta"]["content"],
+                    "***",
+                )
+                self.assertEqual(evs_a[1].data_payload, "[DONE]")
+
+                # (B) BOM + LF + invalid JSON + [DONE]: MUST fail closed with redaction_error!
+                before_b = await self.proxy_stats(port)
+                resp_b = await exchange(
+                    port,
+                    request(
+                        port,
+                        chat_body(
+                            "custom_sse",
+                            prefix_hex="efbbbf0a",
+                            frames=["data: {invalid}\n\n", "data: [DONE]\n\n"],
+                        ),
+                    ),
+                    timeout=5.0,
+                )
+                self.assert_stream_head(resp_b.status, resp_b.headers)
+                self.assertFalse(resp_b.complete)
+                self.assertNotIn(b"[DONE]", resp_b.body)
+                await poll_until(
+                    lambda: self.proxy_stats(port),
+                    lambda s: s["in_flight"] == 0
+                    and s["close_reasons"]["redaction_error"] == before_b["close_reasons"]["redaction_error"] + 1,
+                )
+
+                # (C) Leading LF + non-byte-0 BOM before data: field -> unknown field `\xef\xbb\xbfdata`, ignored!
+                resp_c = await exchange(
+                    port,
+                    request(
+                        port,
+                        chat_body(
+                            "custom_sse",
+                            prefix_hex="0aefbbbf",
+                            frames=[make_chunk_sse(content="hidden"), "data: [DONE]\n\n"],
+                        ),
+                    ),
+                    timeout=5.0,
+                )
+                self.assert_stream_head(resp_c.status, resp_c.headers)
+                self.assertTrue(resp_c.complete)
+                evs_c = parse_sse_wire_stream(resp_c.body)
+                self.assertEqual(len(evs_c), 1)
+                self.assertEqual(evs_c[0].data_payload, "[DONE]")
+
+                # (D) BOM-only empty stream + clean 0\r\n\r\n -> clean empty completion!
+                before_d = await self.proxy_stats(port)
+                resp_d = await exchange(
+                    port,
+                    request(
+                        port,
+                        chat_body("custom_sse", frames=[{"hex": "efbbbf"}]),
+                    ),
+                    timeout=5.0,
+                )
+                self.assert_stream_head(resp_d.status, resp_d.headers)
+                self.assertTrue(resp_d.complete)
+                self.assertEqual(resp_d.body, b"")
+                await poll_until(
+                    lambda: self.proxy_stats(port),
+                    lambda s: s["in_flight"] == 0
+                    and s["close_reasons"]["normal_completion"] == before_d["close_reasons"]["normal_completion"] + 1,
                 )
 
     async def test_unsatisfiable_max_sse_event_bytes_fails_closed_with_event_overflow(self) -> None:
@@ -1788,6 +2046,137 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                 for reason in ("client_disconnected", "downstream_error")),
             1,
         )
+
+    async def test_redaction_backpressure_stall_and_resume_with_oracle(self) -> None:
+        """Regression for B5: prove natural upstream backpressure plateau and exact resume under redaction."""
+        patterns = ["SECRET_BP_TOKEN_ALPHA_01", "SECRET_BP_TOKEN_BETA_99"]
+        replacement = "[REDACTED]"
+        event_count = 2048
+        chunk_chars = 1024
+        body = chat_body(
+            "bench_stream",
+            mode="pattern_rich",
+            seed=20270309,
+            event_count=event_count,
+            chunk_chars=chunk_chars,
+            pattern_every=16,
+            patterns=patterns,
+            write_high_water=16384,
+            write_low_water=4096,
+        )
+
+        # Capture ground-truth unredacted text directly from Mock to feed our independent oracle.
+        direct_resp = await exchange(self.mock.port, request(self.mock.port, body), timeout=15.0)
+        self.assertTrue(direct_resp.complete)
+        direct_events = parse_sse_wire_stream(direct_resp.body)
+        direct_text = "".join(
+            json.loads(ev.data_payload)["choices"][0]["delta"].get("content", "")
+            for ev in direct_events
+            if ev.data_payload and ev.data_payload != "[DONE]"
+        )
+        expected_redacted = oracle_redact_text(direct_text, patterns, replacement)
+        self.assertNotEqual(expected_redacted, direct_text)
+
+        await self.mock_control("reset", method="POST")
+        port, _, _, _ = await self.start_proxy_instance(
+            "--redact-mode",
+            "state-aware",
+            "--redact-word",
+            patterns[0],
+            "--redact-word",
+            patterns[1],
+            "--redact-replacement",
+            replacement,
+            "--downstream-write-timeout-ms",
+            "10000",
+            "--stream-idle-timeout-ms",
+            "10000",
+        )
+        baseline = await self.proxy_stats(port)
+        baseline_fds = baseline["open_fds"]
+
+        sock = await asyncio.to_thread(RawBlockingSocket, port, rcvbuf=4096)
+        try:
+            await asyncio.to_thread(sock.send_all, request(port, body))
+            status, headers = await asyncio.to_thread(sock.read_head, timeout=3.0)
+            self.assert_stream_head(status, headers)
+            first_chunks: list[bytes] = []
+            for _ in range(2):
+                ch = await asyncio.to_thread(sock.read_chunk, timeout=3.0)
+                self.assertIsNotNone(ch)
+                first_chunks.append(ch)
+
+            # Stop reading and verify Mock's upstream write progress plateaus well below event_count!
+            stalled = False
+            plateau_events = 0
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                s1 = await self.mock_control("stats")
+                if s1["active_connections"] == 1 and s1["bench_events_written"] > 0:
+                    await asyncio.sleep(0.08)
+                    s2 = await self.mock_control("stats")
+                    if (
+                        s2["active_connections"] == 1
+                        and s2["completed_streams"] == 0
+                        and s2["bench_events_written"] == s1["bench_events_written"]
+                        and s2["bench_events_written"] < event_count
+                    ):
+                        stalled = True
+                        plateau_events = s2["bench_events_written"]
+                        break
+                await asyncio.sleep(0.02)
+
+            self.assertTrue(
+                stalled,
+                f"Expected Mock upstream to stall under redaction backpressure; stats={await self.mock_control('stats')!r}",
+            )
+            self.assertLess(plateau_events, event_count)
+
+            # Resume draining the entire stream to clean 0\r\n\r\n completion.
+            def drain_rest() -> list[bytes]:
+                rest: list[bytes] = []
+                while True:
+                    c = sock.read_chunk(timeout=10.0)
+                    if c is None:
+                        raise AssertionError("unexpected premature EOF on resume")
+                    if c == b"":
+                        break
+                    rest.append(c)
+                return rest
+
+            rest_chunks = await asyncio.wait_for(asyncio.to_thread(drain_rest), 15.0)
+            all_chunks = first_chunks + rest_chunks
+            pieces: list[str] = []
+            saw_finish = False
+            saw_done = False
+            for idx, ch in enumerate(all_chunks):
+                self.assertLessEqual(len(ch), 65536)
+                ev = parse_single_sse_frame(ch, strip_bom=(idx == 0))
+                if ev.data_payload == "[DONE]":
+                    saw_done = True
+                elif ev.data_payload is not None:
+                    obj = json.loads(ev.data_payload)
+                    ch0 = obj["choices"][0]
+                    c = ch0["delta"].get("content")
+                    if isinstance(c, str):
+                        pieces.append(c)
+                    if ch0.get("finish_reason") == "stop":
+                        saw_finish = True
+
+            self.assertTrue(saw_finish and saw_done)
+            self.assertEqual("".join(pieces), expected_redacted)
+        finally:
+            sock.close()
+
+        await poll_until(lambda: self.mock_control("stats"), lambda s: s["active_connections"] == 0)
+        final = await poll_until(
+            lambda: self.proxy_stats(port),
+            lambda s: s["in_flight"] == 0
+            and s["active_connections"] == 1
+            and s["open_fds"] == baseline_fds,
+            timeout=3.0,
+        )
+        self.assertEqual(final["close_reasons"]["normal_completion"], baseline["close_reasons"]["normal_completion"] + 1)
 
     async def test_openai_python_sdk_redaction_e2e(self) -> None:
         try:

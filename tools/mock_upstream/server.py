@@ -53,7 +53,10 @@ MAX_INCOMING_BODY_BYTES = 16 * 1024 * 1024
 MAX_RECORDED_REQUESTS = 64
 MAX_ABORT_TIMESTAMPS = 65536
 MAX_CUSTOM_SSE_TOTAL_BYTES = 32 * 1024 * 1024
+MAX_BENCH_STREAM_BYTES = 32 * 1024 * 1024
 MAX_BENCH_CACHE_ENTRIES = 64
+MAX_BENCH_CACHE_BYTES = 32 * 1024 * 1024
+MAX_MODEL_NAME_BYTES = 256
 
 DEFAULT_BENCH_PATTERNS: tuple[str, ...] = (
     "SECRET_TOKEN_ALPHA_01",
@@ -329,38 +332,46 @@ class LockstepGate:
             seq: int,
             timeout_s: float,
             reader: asyncio.StreamReader,
+            *,
+            eof_task: asyncio.Task[None] | None = None,
     ) -> str:
         """Wait for seq ACK while also observing peer disconnect.
 
         Prioritizes disconnect over simultaneous ACK so a half-closed/disconnected
-        peer does not spuriously advance the stream.
+        peer does not spuriously advance the stream. When `eof_task` is provided by
+        the caller, reuses that single EOF observer without spawning a second
+        concurrent `reader.read(1)` and without cancelling the caller's task.
         Returns one of: "acked", "timeout", "disconnected".
         """
         ev = self.events[seq]
-        if reader.at_eof():
+        if reader.at_eof() or (eof_task is not None and eof_task.done()):
             self.abandoned = True
             return "disconnected"
         if ev.is_set():
             return "acked"
 
         ack_task = asyncio.create_task(ev.wait())
-        eof_task = asyncio.create_task(reader.read(1))
+        owns_eof = eof_task is None
+        active_eof_task: asyncio.Task[Any] = (
+            asyncio.create_task(reader.read(1)) if owns_eof else eof_task
+        )
         try:
             done, pending = await asyncio.wait(
-                {ack_task, eof_task},
+                {ack_task, active_eof_task},
                 timeout=timeout_s,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            for task in pending:
+            to_cancel = [t for t in pending if t is ack_task or owns_eof]
+            for task in to_cancel:
                 task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            if to_cancel:
+                await asyncio.gather(*to_cancel, return_exceptions=True)
 
             if not done:
                 self.timed_out = True
                 return "timeout"
             # Disconnect takes strict precedence if EOF arrived before, with, or during cleanup.
-            if (eof_task in done and not eof_task.cancelled()) or reader.at_eof():
+            if (active_eof_task in done and not active_eof_task.cancelled()) or reader.at_eof():
                 self.abandoned = True
                 return "disconnected"
             if ack_task in done and not ack_task.cancelled():
@@ -368,10 +379,15 @@ class LockstepGate:
             self.abandoned = True
             return "disconnected"
         finally:
-            for task in (ack_task, eof_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(ack_task, eof_task, return_exceptions=True)
+            cleanup: list[asyncio.Task[Any]] = []
+            if not ack_task.done():
+                ack_task.cancel()
+                cleanup.append(ack_task)
+            if owns_eof and not active_eof_task.done():
+                active_eof_task.cancel()
+                cleanup.append(active_eof_task)
+            if cleanup:
+                await asyncio.gather(*cleanup, return_exceptions=True)
 
     def to_dict(self, gate_id: str) -> dict[str, Any]:
         return {
@@ -992,6 +1008,14 @@ class _DataStreamTracker:
         if self._generation == self._server._stats_generation:
             self._server._burst_events_written += 1
 
+    def record_custom_event(self) -> None:
+        if self._generation == self._server._stats_generation:
+            self._server._custom_events_written += 1
+
+    def record_bench_event(self) -> None:
+        if self._generation == self._server._stats_generation:
+            self._server._bench_events_written += 1
+
     def record_interim_response(self) -> None:
         if self._generation == self._server._stats_generation:
             self._server._interim_responses_sent += 1
@@ -1012,6 +1036,14 @@ class _CustomFrame:
     barrier: bool | None = None
 
 
+def _validate_utf8_str(value: str, label: str) -> bytes:
+    """Validate that `value` encodes cleanly as strict UTF-8 (rejects lone surrogates)."""
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{label} contains invalid UTF-8 / lone surrogate: {exc}") from exc
+
+
 def _decode_custom_bytes(
         *,
         text: Any = None,
@@ -1025,7 +1057,7 @@ def _decode_custom_bytes(
     if text is not None:
         if not isinstance(text, str):
             raise ValueError(f"{label} 'text' must be a string")
-        return text.encode("utf-8")
+        return _validate_utf8_str(text, f"{label} 'text'")
     if hex_str is not None:
         if not isinstance(hex_str, str):
             raise ValueError(f"{label} 'hex' must be a string")
@@ -1209,11 +1241,14 @@ class MockUpstreamServer:
         self._completed_streams: int = 0
         self._aborted_streams: int = 0
         self._burst_events_written: int = 0
+        self._custom_events_written: int = 0
+        self._bench_events_written: int = 0
         self._interim_responses_sent: int = 0
         self._last_abort_monotonic: float | None = None
         self._abort_timestamps: dict[str, float] = {}
         self._scenario_counts: dict[str, int] = {}
         self._bench_cache: dict[tuple[Any, ...], tuple[bytes, ...]] = {}
+        self._bench_cache_bytes: int = 0
 
     @property
     def host(self) -> str:
@@ -1410,6 +1445,8 @@ class MockUpstreamServer:
             "completed_streams": self._completed_streams,
             "aborted_streams": self._aborted_streams,
             "burst_events_written": self._burst_events_written,
+            "custom_events_written": self._custom_events_written,
+            "bench_events_written": self._bench_events_written,
             "interim_responses_sent": self._interim_responses_sent,
             "last_abort_monotonic": self._last_abort_monotonic,
             "abort_timestamps": dict(self._abort_timestamps),
@@ -1428,6 +1465,8 @@ class MockUpstreamServer:
         self._completed_streams = 0
         self._aborted_streams = 0
         self._burst_events_written = 0
+        self._custom_events_written = 0
+        self._bench_events_written = 0
         self._interim_responses_sent = 0
         self._last_abort_monotonic = None
         self._abort_timestamps.clear()
@@ -1862,6 +1901,7 @@ class MockUpstreamServer:
         if client_stream_id is not None:
             if not client_stream_id or len(client_stream_id) > 256:
                 raise ValueError("stream_id must be a non-empty string of at most 256 chars")
+            _validate_utf8_str(client_stream_id, "stream_id")
             tracker.set_client_stream_id(client_stream_id)
         tracker.record_scenario(scenario)
 
@@ -2744,6 +2784,7 @@ class MockUpstreamServer:
             or params.get_str("x-mock-custom-id", "custom_id")
             or "default"
         )
+        _validate_utf8_str(gate_id, "gate_id")
         step_timeout_ms = params.get_float(
             "x-mock-step-timeout-ms", "step_timeout_ms", 5000.0, minimum=10.0
         )
@@ -2800,7 +2841,7 @@ class MockUpstreamServer:
         total_bytes = len(prefix_bytes) + len(abort_raw_bytes)
         for idx, item in enumerate(raw_frames):
             if isinstance(item, str):
-                data = item.encode("utf-8")
+                data = _validate_utf8_str(item, f"frames[{idx}]")
                 parsed_frames.append(_CustomFrame(data=data))
             elif isinstance(item, dict):
                 data = _decode_custom_bytes(
@@ -2812,7 +2853,10 @@ class MockUpstreamServer:
                 raw_delay = item.get("delay_ms", 0.0)
                 if isinstance(raw_delay, bool) or not isinstance(raw_delay, (int, float)):
                     raise ValueError(f"frames[{idx}].delay_ms must be a finite number")
-                f_delay = float(raw_delay)
+                try:
+                    f_delay = float(raw_delay)
+                except OverflowError as exc:
+                    raise ValueError(f"frames[{idx}].delay_ms overflows finite float") from exc
                 if not math.isfinite(f_delay) or f_delay < 0.0:
                     raise ValueError(f"frames[{idx}].delay_ms must be >= 0")
                 raw_barrier = item.get("barrier", None)
@@ -2852,19 +2896,13 @@ class MockUpstreamServer:
         if transport is not None and write_high is not None and write_low is not None:
             transport.set_write_buffer_limits(high=write_high, low=write_low)
 
-        eof_task = asyncio.create_task(_wait_for_eof(reader)) if not any_barrier else None
+        # Single shared EOF observer for the entire stream (both barrier and non-barrier paths).
+        eof_task = asyncio.create_task(_wait_for_eof(reader))
 
         async def drain_or_eof(*, is_terminal: bool = False) -> bool:
-            if eof_task is None:
-                await channel.drain()
-                return True if is_terminal else (not reader.at_eof())
             if eof_task.done() or reader.at_eof():
                 return False
-            if (
-                write_high is not None
-                and transport is not None
-                and transport.get_write_buffer_size() >= write_high
-            ):
+            if transport is None or transport.get_write_buffer_size() > 0:
                 drain_task = asyncio.create_task(channel.drain())
                 try:
                     done, _ = await asyncio.wait(
@@ -2887,8 +2925,6 @@ class MockUpstreamServer:
             return not (eof_task.done() or reader.at_eof())
 
         async def sleep_or_eof(delay_s: float) -> bool:
-            if eof_task is None:
-                return await wait_delay_or_disconnect(reader, delay_s) == "elapsed"
             if eof_task.done() or reader.at_eof():
                 return False
             if delay_s <= 0.0:
@@ -3019,10 +3055,11 @@ class MockUpstreamServer:
                                 gate.abandoned = True
                             tracker.mark_aborted()
                             return
+                    tracker.record_custom_event()
 
                 if gate is not None and frame_has_barrier[seq]:
-                    outcome = await gate.wait_ack(seq, step_timeout_s, reader)
-                    if outcome != "acked" or reader.at_eof():
+                    outcome = await gate.wait_ack(seq, step_timeout_s, reader, eof_task=eof_task)
+                    if outcome != "acked" or reader.at_eof() or eof_task.done():
                         if outcome == "acked":
                             gate.abandoned = True
                         tracker.mark_aborted()
@@ -3114,6 +3151,10 @@ class MockUpstreamServer:
             elif write_low > write_high:
                 raise ValueError("write_low_water must be <= write_high_water")
 
+        model_bytes = _validate_utf8_str(model, "model")
+        if len(model_bytes) > MAX_MODEL_NAME_BYTES:
+            raise ValueError(f"bench_stream model exceeds {MAX_MODEL_NAME_BYTES} UTF-8 bytes")
+
         raw_patterns = params.get_list("patterns")
         if raw_patterns is None:
             patterns = DEFAULT_BENCH_PATTERNS
@@ -3124,10 +3165,21 @@ class MockUpstreamServer:
             for idx, pat in enumerate(raw_patterns):
                 if not isinstance(pat, str) or not pat:
                     raise ValueError(f"patterns[{idx}] must be a non-empty string")
-                if len(pat.encode("utf-8")) > 1024:
+                if len(_validate_utf8_str(pat, f"patterns[{idx}]")) > 1024:
                     raise ValueError(f"patterns[{idx}] exceeds 1024 UTF-8 bytes")
                 checked.append(pat)
             patterns = tuple(checked)
+
+        # Pre-generation byte budget: prevent excessive CPU/RAM allocation from huge
+        # event_count * (chunk_chars + model + JSON framing).
+        max_pat_expansion = max((len(p.encode("utf-8")) for p in patterns), default=1)
+        est_per_event = chunk_chars * 4 + len(model_bytes) + 180 + max_pat_expansion
+        est_total_bytes = (event_count + 3) * est_per_event
+        if est_total_bytes > MAX_BENCH_STREAM_BYTES:
+            raise ValueError(
+                f"bench_stream estimated payload ({est_total_bytes} bytes) exceeds "
+                f"{MAX_BENCH_STREAM_BYTES} byte cap"
+            )
 
         cache_key = (
             mode,
@@ -3151,9 +3203,17 @@ class MockUpstreamServer:
                 patterns=patterns,
                 model=model,
             )
-            if len(self._bench_cache) >= MAX_BENCH_CACHE_ENTRIES:
-                self._bench_cache.clear()
-            self._bench_cache[cache_key] = encoded_frames
+            entry_bytes = sum(len(chunk) for chunk in encoded_frames)
+            if entry_bytes <= MAX_BENCH_CACHE_BYTES:
+                while self._bench_cache and (
+                    len(self._bench_cache) >= MAX_BENCH_CACHE_ENTRIES
+                    or self._bench_cache_bytes + entry_bytes > MAX_BENCH_CACHE_BYTES
+                ):
+                    oldest_key = next(iter(self._bench_cache))
+                    evicted = self._bench_cache.pop(oldest_key)
+                    self._bench_cache_bytes -= sum(len(chunk) for chunk in evicted)
+                self._bench_cache[cache_key] = encoded_frames
+                self._bench_cache_bytes += entry_bytes
 
         transport = channel.writer.transport
         if transport is not None and write_high is not None and write_low is not None:
@@ -3173,11 +3233,7 @@ class MockUpstreamServer:
         async def drain_or_eof(*, is_terminal: bool = False) -> bool:
             if eof_task.done() or reader.at_eof():
                 return False
-            if (
-                write_high is not None
-                and transport is not None
-                and transport.get_write_buffer_size() >= write_high
-            ):
+            if transport is None or transport.get_write_buffer_size() > 0:
                 drain_task = asyncio.create_task(channel.drain())
                 try:
                     done, _ = await asyncio.wait(
@@ -3231,6 +3287,7 @@ class MockUpstreamServer:
                 if not await drain_or_eof():
                     tracker.mark_aborted()
                     return
+                tracker.record_bench_event()
                 if role_offset <= idx < content_end_idx:
                     content_sent += 1
                     if stall_after_events is not None and content_sent == stall_after_events and stall_s > 0.0:

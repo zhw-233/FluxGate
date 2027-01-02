@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,6 +36,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Sequence
 
@@ -80,14 +82,20 @@ def _utf8_scalar_width(first_byte: int) -> int:
     raise ValueError(f"invalid UTF-8 lead byte: 0x{first_byte:02x}")
 
 
-def oracle_redact_text(text: str, patterns: Sequence[str], replacement: str) -> str:
-    """Independent brute-force leftmost-longest non-overlapping UTF-8 oracle."""
+def oracle_redact_text_with_count(
+    text: str, patterns: Sequence[str], replacement: str
+) -> tuple[str, int]:
+    """Independent brute-force leftmost-longest non-overlapping UTF-8 oracle.
+
+    Returns (redacted_text, match_count).
+    """
     data = text.encode("utf-8")
     rep_bytes = replacement.encode("utf-8")
     unique_pats = sorted({p.encode("utf-8") for p in patterns if p}, key=len, reverse=True)
     if not unique_pats:
-        return text
+        return text, 0
     out = bytearray()
+    matches = 0
     i = 0
     n = len(data)
     while i < n:
@@ -98,12 +106,18 @@ def oracle_redact_text(text: str, patterns: Sequence[str], replacement: str) -> 
                 break
         if matched_len > 0:
             out.extend(rep_bytes)
+            matches += 1
             i += matched_len
         else:
             step = _utf8_scalar_width(data[i])
             out.extend(data[i : i + step])
             i += step
-    return out.decode("utf-8")
+    return out.decode("utf-8"), matches
+
+
+def oracle_redact_text(text: str, patterns: Sequence[str], replacement: str) -> str:
+    redacted, _ = oracle_redact_text_with_count(text, patterns, replacement)
+    return redacted
 
 
 def nearest_rank_percentile(values: Sequence[float], pct: float) -> float | None:
@@ -550,24 +564,36 @@ class SlowBlockingClient:
                 return False, f"non-200 status: {head[:40]!r}"
             pieces: list[str] = []
             chunks_read = 0
+            saw_finish = False
+            saw_done = False
             while True:
                 line = self._read_until(b"\r\n")
                 size = int(line[:-2], 16)
                 if size == 0:
+                    if line != b"0\r\n":
+                        return False, "noncanonical final chunk"
                     if self._read_exact(2) != b"\r\n":
                         return False, "bad final chunk CRLF"
+                    if self.buf or self.sock.recv(1):
+                        return False, "trailing bytes after final chunk"
                     break
                 payload = self._read_exact(size)
                 if self._read_exact(2) != b"\r\n":
                     return False, "bad chunk CRLF"
                 chunks_read += 1
-                content, _, _ = parse_sse_frame_content(payload)
+                content, finish, done = parse_sse_frame_content(payload)
                 if content is not None:
                     pieces.append(content)
+                if finish:
+                    saw_finish = True
+                if done:
+                    saw_done = True
                 if chunks_read == 1 and initial_pause_s > 0:
                     time.sleep(initial_pause_s)
                 elif per_chunk_pause_s > 0 and chunks_read % 4 == 0:
                     time.sleep(per_chunk_pause_s)
+            if not saw_finish or not saw_done:
+                return False, f"missing terminal markers (finish={saw_finish}, done={saw_done})"
             actual = "".join(pieces)
             if actual != expected_text:
                 return False, f"slow consumer output mismatch ({len(actual)} vs {len(expected_text)})"
@@ -791,6 +817,63 @@ async def poll_until(fetch: Any, predicate: Any, *, timeout: float = 5.0, interv
     raise RuntimeError(f"condition not satisfied within {timeout}s; last={last!r}")
 
 
+class _IsolatedRssSampler:
+    """Dedicated background OS thread for live process RSS sampling with measured cadence.
+
+    Runs independently of both the asyncio event loop and slow-consumer worker threads.
+    """
+
+    def __init__(self, pid: int, requested_interval_ms: float) -> None:
+        self._pid = pid
+        self._interval_s = max(0.005, requested_interval_ms / 1000.0)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="fluxgate-rss-sampler", daemon=True)
+        self.rss_samples: list[int] = []
+        self.hwm_samples: list[int] = []
+        self.timestamps: list[float] = []
+        self.method: str = ""
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        next_tick = time.monotonic()
+        while not self._stop.is_set():
+            ts = time.monotonic()
+            rss_v, hwm_v, method = sample_process_rss_kib(self._pid)
+            self.method = method
+            if rss_v is not None:
+                self.rss_samples.append(rss_v)
+                self.timestamps.append(ts)
+            if hwm_v is not None:
+                self.hwm_samples.append(hwm_v)
+            next_tick += self._interval_s
+            wait_s = next_tick - time.monotonic()
+            if wait_s < 0.0:
+                next_tick = time.monotonic()
+                wait_s = 0.0
+            if self._stop.wait(timeout=wait_s):
+                break
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=3.0)
+
+    def actual_interval_summary_ms(self) -> dict[str, Any]:
+        if len(self.timestamps) < 2:
+            return {"count": 0, "min_ms": None, "mean_ms": None, "max_ms": None}
+        deltas = [
+            (self.timestamps[i] - self.timestamps[i - 1]) * 1000.0
+            for i in range(1, len(self.timestamps))
+        ]
+        return {
+            "count": len(deltas),
+            "min_ms": round(min(deltas), 3),
+            "mean_ms": round(sum(deltas) / len(deltas), 3),
+            "max_ms": round(max(deltas), 3),
+        }
+
+
 async def run_group4(
     *,
     fluxgate_bin: Path,
@@ -843,31 +926,11 @@ async def run_group4(
         idle_open_fds = int(idle_stats["open_fds"])
         baseline_rss, baseline_hwm, rss_method = sample_process_rss_kib(fg.pid)
 
-        rss_samples: list[int] = []
-        hwm_samples: list[int] = []
-        if baseline_rss is not None:
-            rss_samples.append(baseline_rss)
-        if baseline_hwm is not None:
-            hwm_samples.append(baseline_hwm)
-
-        stop_sampling = asyncio.Event()
-
-        async def rss_sampler() -> None:
-            interval_s = max(0.005, rss_sample_ms / 1000.0)
-            while not stop_sampling.is_set():
-                rss_v, hwm_v, _ = await asyncio.to_thread(sample_process_rss_kib, fg.pid)
-                if rss_v is not None:
-                    rss_samples.append(rss_v)
-                if hwm_v is not None:
-                    hwm_samples.append(hwm_v)
-                try:
-                    await asyncio.wait_for(stop_sampling.wait(), timeout=interval_s)
-                except asyncio.TimeoutError:
-                    pass
-
-        sampler_task = asyncio.create_task(rss_sampler())
+        sampler = _IsolatedRssSampler(fg.pid, rss_sample_ms)
+        sampler.start()
         try:
-            # Phase 4A: Concurrent slow consumers under active AC redaction.
+            # Phase 4A: Concurrent slow consumers in a dedicated pool sized to `slow_streams`
+            # so all slow clients truly overlap simultaneously (never starved by default pool caps).
             slow_body = make_bench_body(
                 mode="pattern_rich",
                 seed=seed,
@@ -891,9 +954,11 @@ async def run_group4(
                     expected_text=expected_rich_redacted,
                 )
 
-            slow_results = await asyncio.gather(
-                *(asyncio.to_thread(_run_slow_one) for _ in range(slow_streams))
-            )
+            loop = asyncio.get_running_loop()
+            with ThreadPoolExecutor(max_workers=max(1, slow_streams)) as slow_pool:
+                slow_results = await asyncio.gather(
+                    *(loop.run_in_executor(slow_pool, _run_slow_one) for _ in range(slow_streams))
+                )
             slow_completed = sum(1 for ok, _ in slow_results if ok)
             slow_errors = [err for ok, err in slow_results if not ok and err]
 
@@ -963,44 +1028,61 @@ async def run_group4(
 
             await asyncio.gather(*(_cancel_one(i) for i in range(cancel_streams)))
 
-            # Wait for all upstream streams to register abort timestamps and close cleanly.
-            aborts_resp = await poll_until(
-                lambda: http_get_json(mock.port, "/_control/aborts"),
-                lambda d: all(sid in d["aborts"] for sid in close_times),
-                timeout=5.0,
-            )
-            await poll_until(
-                lambda: http_get_json(mock.port, "/_control/stats"),
-                lambda s: s["active_connections"] == 0,
-                timeout=5.0,
-            )
-            post_stats = await poll_until(
-                lambda: http_get_json(fg.port, "/stats"),
-                lambda s: (
-                    s["in_flight"] == 0
-                    and s["active_connections"] == 1
-                    and s["open_fds"] == idle_open_fds
-                ),
-                timeout=5.0,
-            )
+            # Poll for abort timestamps without aborting failure collection on partial timeout.
+            try:
+                aborts_resp = await poll_until(
+                    lambda: http_get_json(mock.port, "/_control/aborts"),
+                    lambda d: all(sid in d["aborts"] for sid in close_times),
+                    timeout=5.0,
+                )
+            except RuntimeError:
+                aborts_resp = await http_get_json(mock.port, "/_control/aborts")
+
+            try:
+                await poll_until(
+                    lambda: http_get_json(mock.port, "/_control/stats"),
+                    lambda s: s["active_connections"] == 0,
+                    timeout=5.0,
+                )
+            except RuntimeError:
+                pass
+            try:
+                post_stats = await poll_until(
+                    lambda: http_get_json(fg.port, "/stats"),
+                    lambda s: (
+                        s["in_flight"] == 0
+                        and s["active_connections"] == 1
+                        and s["open_fds"] == idle_open_fds
+                    ),
+                    timeout=5.0,
+                )
+            except RuntimeError:
+                post_stats = await http_get_json(fg.port, "/stats")
         finally:
-            stop_sampling.set()
-            await sampler_task
+            sampler.stop()
 
         final_rss, final_hwm, _ = sample_process_rss_kib(fg.pid)
-        if final_rss is not None:
-            rss_samples.append(final_rss)
-        if final_hwm is not None:
-            hwm_samples.append(final_hwm)
+        all_rss = ([baseline_rss] if baseline_rss is not None else []) + sampler.rss_samples + (
+            [final_rss] if final_rss is not None else []
+        )
+        all_hwm = ([baseline_hwm] if baseline_hwm is not None else []) + sampler.hwm_samples + (
+            [final_hwm] if final_hwm is not None else []
+        )
 
         teardown_ms: list[float] = []
-        aborts_map = aborts_resp["aborts"]
+        aborts_map = aborts_resp.get("aborts", {})
         for sid, t_close in close_times.items():
             abort_ts = aborts_map.get(sid)
             if abort_ts is None:
                 cancel_errors.append(f"{sid}: missing abort timestamp")
             else:
-                teardown_ms.append(max(0.0, (float(abort_ts) - t_close) * 1000.0))
+                delta_ms = (float(abort_ts) - t_close) * 1000.0
+                if delta_ms < 0.0:
+                    cancel_errors.append(
+                        f"{sid}: abort timestamp preceded client close ({delta_ms:.3f} ms)"
+                    )
+                else:
+                    teardown_ms.append(delta_ms)
 
         post_open_fds = int(post_stats["open_fds"])
         return {
@@ -1024,13 +1106,14 @@ async def run_group4(
                 "sample_errors": cancel_errors[:5],
             },
             "resources": {
-                "rss_method": rss_method,
-                "rss_sample_interval_ms": rss_sample_ms,
-                "rss_sample_count": len(rss_samples),
+                "rss_method": sampler.method or rss_method,
+                "rss_requested_interval_ms": rss_sample_ms,
+                "rss_actual_interval_ms": sampler.actual_interval_summary_ms(),
+                "rss_sample_count": len(all_rss),
                 "baseline_rss_kib": baseline_rss,
-                "peak_sampled_rss_kib": max(rss_samples) if rss_samples else None,
+                "peak_sampled_rss_kib": max(all_rss) if all_rss else None,
                 "final_rss_kib": final_rss,
-                "vm_hwm_kib": max(hwm_samples) if hwm_samples else None,
+                "vm_hwm_kib": max(all_hwm) if all_hwm else None,
                 "idle_open_fds": idle_open_fds,
                 "post_run_open_fds": post_open_fds,
                 "open_fds_returned_to_baseline": post_open_fds == idle_open_fds,
@@ -1087,6 +1170,7 @@ async def run_all_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
             groups: dict[str, Any] = {}
             raw_texts: dict[str, str] = {}
             expected_redacted: dict[str, str] = {}
+            match_counts: dict[str, int] = {}
 
             # Group 1 — Direct Client -> Mock
             await mock.reset_all()
@@ -1103,13 +1187,15 @@ async def run_all_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 g1[wl_name] = metrics
                 raw_texts[wl_name] = text
-                expected_redacted[wl_name] = oracle_redact_text(
+                redacted, count = oracle_redact_text_with_count(
                     text, BENCH_PATTERNS, BENCH_REPLACEMENT
                 )
+                expected_redacted[wl_name] = redacted
+                match_counts[wl_name] = count
             # Sanity-check our clean vs pattern_rich contrast!
-            if expected_redacted["clean"] != raw_texts["clean"]:
+            if match_counts["clean"] != 0:
                 raise RuntimeError("clean workload unexpectedly matched a benchmark pattern")
-            if expected_redacted["pattern_rich"] == raw_texts["pattern_rich"]:
+            if match_counts["pattern_rich"] == 0:
                 raise RuntimeError("pattern_rich workload did not match any benchmark pattern")
             groups["group1_direct"] = g1
 
@@ -1181,6 +1267,7 @@ async def run_all_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
                     fg.stop()
 
             # Group 4 — Slow Consumers & Active Client Cancellations (fresh FluxGate process)
+            g4_cancel_concurrency = min(8, max(2, args.concurrency))
             groups["group4_backpressure_cancel"] = await run_group4(
                 fluxgate_bin=fluxgate_bin,
                 mock=mock,
@@ -1188,7 +1275,7 @@ async def run_all_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
                 expected_rich_redacted=expected_redacted["pattern_rich"],
                 slow_streams=args.group4_slow_streams,
                 cancel_streams=args.group4_cancel_streams,
-                cancel_concurrency=min(8, max(2, args.concurrency)),
+                cancel_concurrency=g4_cancel_concurrency,
                 rss_sample_ms=args.rss_sample_ms,
                 seed=args.seed,
                 event_count=args.event_count,
@@ -1206,7 +1293,8 @@ async def run_all_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
                     "seed": args.seed,
                     "event_count": args.event_count,
                     "chunk_chars": args.chunk_chars,
-                    "pattern_every": args.pattern_every,
+                    "pattern_every_attempted": args.pattern_every,
+                    "pattern_rich_actual_matches": match_counts["pattern_rich"],
                     "interval_ms": args.interval_ms,
                     "concurrency": args.concurrency,
                     "warmup_requests": args.warmup,
@@ -1215,8 +1303,15 @@ async def run_all_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
                     "dictionary_max_pattern_bytes": max(len(p.encode("utf-8")) for p in BENCH_PATTERNS),
                     "dictionary_total_bytes": sum(len(p.encode("utf-8")) for p in BENCH_PATTERNS),
                     "replacement": BENCH_REPLACEMENT,
-                    "group4_slow_streams": args.group4_slow_streams,
-                    "group4_cancel_streams": args.group4_cancel_streams,
+                    "group4": {
+                        "warmup_requests": 0,
+                        "interval_ms": 0.0,
+                        "slow_streams": args.group4_slow_streams,
+                        "slow_concurrency": args.group4_slow_streams,
+                        "cancel_streams": args.group4_cancel_streams,
+                        "cancel_concurrency": g4_cancel_concurrency,
+                        "rss_requested_interval_ms": args.rss_sample_ms,
+                    },
                 },
                 "groups": groups,
             }
@@ -1250,10 +1345,34 @@ def validate_result_schema_and_correctness(report: dict[str, Any]) -> None:
     assert res["rss_sample_count"] >= 1
     assert res["peak_sampled_rss_kib"] is not None
 
+    # Reconcile Group 4 close reasons with attempted slow consumers & active cancellations!
+    cr = res["close_reasons"]
+    assert cr["normal_completion"] == g4["slow_consumers"]["completed"], (
+        f"group4 normal_completion mismatch: {cr}"
+    )
+    assert cr["client_disconnected"] == g4["cancellations"]["attempted"], (
+        f"group4 client_disconnected mismatch: {cr}"
+    )
+    for err_reason in (
+        "upstream_error",
+        "redaction_error",
+        "event_overflow",
+        "downstream_write_timeout",
+        "stream_idle_timeout",
+        "downstream_error",
+        "internal_error",
+    ):
+        assert cr.get(err_reason, 0) == 0, f"unexpected group4 {err_reason}: {cr}"
+
+
+def _fmt_ms(val: float | None) -> str:
+    return "N/A" if val is None else f"{val:.3f}"
+
 
 def format_markdown_summary(report: dict[str, Any]) -> str:
     env = report["environment"]
     ctrl = report["controls"]
+    g4_ctrl = ctrl["group4"]
     groups = report["groups"]
 
     def row(label: str, gkey: str, wl: str) -> str:
@@ -1263,8 +1382,8 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
         return (
             f"| {label} | {wl} | {m['completed']}/{m['attempted']} "
             f"| {m['failure_rate'] * 100:.2f}% "
-            f"| {t['p50_ms']:.3f} | {t['p95_ms']:.3f} | {t['p99_ms']:.3f} "
-            f"| {e['p50_ms']:.3f} | {e['p95_ms']:.3f} | {e['p99_ms']:.3f} "
+            f"| {_fmt_ms(t['p50_ms'])} | {_fmt_ms(t['p95_ms'])} | {_fmt_ms(t['p99_ms'])} "
+            f"| {_fmt_ms(e['p50_ms'])} | {_fmt_ms(e['p95_ms'])} | {_fmt_ms(e['p99_ms'])} "
             f"| {m['throughput_req_per_s']:.1f} |"
         )
 
@@ -1272,6 +1391,7 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
     res = g4["resources"]
     td = g4["cancellations"]["teardown_latency_ms"]
     ceilings = res["configured_buffer_ceilings"]
+    actual_iv = res["rss_actual_interval_ms"]
 
     build_flags_note = (
         f", flags `{env['release_cxx_flags']}`"
@@ -1285,11 +1405,17 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
         f"- **Commit**: `{env['git_commit']}` (dirty: `{env['git_dirty']}`)",
         f"- **Build**: `{env['build_type']}` (`{env['compiler']}`{build_flags_note})",
         f"- **Host**: `{env['os']}` / `{env['cpu_model']}` ({env['cpu_count']} logical CPUs)",
-        f"- **Controls**: seed=`{ctrl['seed']}`, events=`{ctrl['event_count']}`, "
+        f"- **Groups 1–3 Controls**: seed=`{ctrl['seed']}`, events=`{ctrl['event_count']}`, "
         f"chunk_chars=`{ctrl['chunk_chars']}`, interval=`{ctrl['interval_ms']} ms`, "
         f"concurrency=`{ctrl['concurrency']}`, warmup=`{ctrl['warmup_requests']}`, "
-        f"measured=`{ctrl['measured_requests']}`, dict=`{ctrl['dictionary_pattern_count']}` patterns "
+        f"measured=`{ctrl['measured_requests']}`, pattern_every_attempted=`{ctrl['pattern_every_attempted']}` "
+        f"(actual matches=`{ctrl['pattern_rich_actual_matches']}`), "
+        f"dict=`{ctrl['dictionary_pattern_count']}` patterns "
         f"(max `{ctrl['dictionary_max_pattern_bytes']} B`, total `{ctrl['dictionary_total_bytes']} B`)",
+        f"- **Group 4 Controls**: warmup=`{g4_ctrl['warmup_requests']}`, interval=`{g4_ctrl['interval_ms']} ms`, "
+        f"slow_streams=`{g4_ctrl['slow_streams']}` (concurrency=`{g4_ctrl['slow_concurrency']}`), "
+        f"cancel_streams=`{g4_ctrl['cancel_streams']}` (concurrency=`{g4_ctrl['cancel_concurrency']}`), "
+        f"rss_requested_interval=`{g4_ctrl['rss_requested_interval_ms']} ms`",
         "",
         "## Groups 1–3: TTFT (First Non-Empty `delta.content`) & E2E Latency",
         "",
@@ -1307,10 +1433,11 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
         "## Group 4: Slow Consumers & Active Client Cancellations",
         "",
         f"- **Slow consumers**: {g4['slow_consumers']['completed']}/{g4['slow_consumers']['attempted']} completed (failure rate {g4['slow_consumers']['failure_rate'] * 100:.2f}%)",
-        f"- **Active cancellations**: {g4['cancellations']['recorded_aborts']}/{g4['cancellations']['attempted']} aborted cleanly (failure rate {g4['cancellations']['failure_rate'] * 100:.2f}%)",
+        f"- **Active cancellations**: {g4['cancellations']['recorded_aborts']}/{g4['cancellations']['attempted']} aborted cleanly (failure rate {g4['cancellations']['failure_rate'] * 100:.2f}%, `client_disconnected={res['close_reasons']['client_disconnected']}`)",
         f"- **Cancellation teardown latency (client close -> Mock abort)**: "
-        f"P50=`{td['p50_ms']:.3f} ms`, P95=`{td['p95_ms']:.3f} ms`, P99=`{td['p99_ms']:.3f} ms`, max=`{td['max_ms']:.3f} ms`",
-        f"- **Live FluxGate RSS** (`{res['rss_method']}`, sampled every `{res['rss_sample_interval_ms']} ms`, `{res['rss_sample_count']}` samples): "
+        f"P50=`{_fmt_ms(td['p50_ms'])} ms`, P95=`{_fmt_ms(td['p95_ms'])} ms`, P99=`{_fmt_ms(td['p99_ms'])} ms`, max=`{_fmt_ms(td['max_ms'])} ms`",
+        f"- **Live FluxGate RSS** (`{res['rss_method']}`, requested `{res['rss_requested_interval_ms']} ms`, "
+        f"measured mean `{_fmt_ms(actual_iv['mean_ms'])} ms` [min `{_fmt_ms(actual_iv['min_ms'])}`, max `{_fmt_ms(actual_iv['max_ms'])}`], `{res['rss_sample_count']}` samples): "
         f"baseline=`{res['baseline_rss_kib']} KiB`, peak_sampled=`{res['peak_sampled_rss_kib']} KiB`, "
         f"final=`{res['final_rss_kib']} KiB`, VmHWM=`{res['vm_hwm_kib']}`",
         f"- **FDs & concurrency**: idle `open_fds={res['idle_open_fds']}`, post-run `open_fds={res['post_run_open_fds']}` "
@@ -1372,8 +1499,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     report = asyncio.run(run_all_benchmarks(args))
-    validate_result_schema_and_correctness(report)
 
+    # Always emit JSON/Markdown reports BEFORE asserting zero failures so any
+    # non-zero failure run still persists its complete diagnostic record.
     md = format_markdown_summary(report)
     if args.output_json:
         out_json = Path(args.output_json)
@@ -1385,6 +1513,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_md.write_text(md, encoding="utf-8")
 
     print(md)
+    try:
+        validate_result_schema_and_correctness(report)
+    except AssertionError as exc:
+        print(f"BENCHMARK VALIDATION FAILED: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

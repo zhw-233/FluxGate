@@ -2297,7 +2297,10 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(pat not in piece for piece in rich_1))
 
     async def test_per_stream_abort_timestamps_for_concurrent_cancellations(self) -> None:
-        async def open_and_cancel(stream_id: str, delay_before_close_s: float) -> float:
+        both_stalled = asyncio.Barrier(2)
+        allow_b_close = asyncio.Event()
+
+        async def open_and_cancel(stream_id: str, *, first: bool) -> float:
             r, w = await asyncio.open_connection(self.host, self.port)
             client = _IncrementalChunkClient(r, w)
             try:
@@ -2327,17 +2330,23 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 await client.read_until(b"\r\n\r\n")
                 await client.read_one_http_chunk()  # role
                 await client.read_one_http_chunk()  # first content event -> now stalled
-                await asyncio.sleep(delay_before_close_s)
+                await both_stalled.wait()
+                if not first:
+                    await allow_b_close.wait()
+                    await asyncio.sleep(0.015)
                 t_close = time.monotonic()
                 await client.close()
+                if first:
+                    await self._wait_stats(lambda s: "stream-a" in s["abort_timestamps"])
+                    allow_b_close.set()
                 return t_close
             except Exception:
                 await client.close()
                 raise
 
         t_a, t_b = await asyncio.gather(
-            open_and_cancel("stream-a", 0.01),
-            open_and_cancel("stream-b", 0.06),
+            open_and_cancel("stream-a", first=True),
+            open_and_cancel("stream-b", first=False),
         )
         stats = await self._wait_stats(
             lambda s: s["active_connections"] == 0 and s["aborted_streams"] == 2
@@ -2345,8 +2354,8 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         aborts = stats["abort_timestamps"]
         self.assertIn("stream-a", aborts)
         self.assertIn("stream-b", aborts)
-        self.assertGreaterEqual(aborts["stream-a"], t_a - 0.05)
-        self.assertGreaterEqual(aborts["stream-b"], t_b - 0.05)
+        self.assertGreaterEqual(aborts["stream-a"], t_a)
+        self.assertGreaterEqual(aborts["stream-b"], t_b)
         self.assertGreater(aborts["stream-b"], aborts["stream-a"])
 
         # Verify GET /_control/aborts exposes all entries and reset clears them.
@@ -2363,6 +2372,204 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             )[3]
         )
         self.assertEqual(after_reset["aborts"], {})
+
+    async def test_blocked_drain_aborts_promptly_on_peer_shutdown(self) -> None:
+        """Regression for B6: barrier custom_sse and default-watermark bench_stream must abort on EOF during drain()."""
+        for label, payload in (
+            (
+                "barrier_custom_sse",
+                {
+                    "model": "mock-custom-sse",
+                    "mock": {
+                        "stream_id": "b6-custom",
+                        "gate_id": "b6-custom-gate",
+                        "barrier": True,
+                        "step_timeout_ms": 50,
+                        "frames": ["data: " + ("x" * (4 * 1024 * 1024)) + "\n\n"],
+                    },
+                },
+            ),
+            (
+                "default_watermark_bench_stream",
+                {
+                    "model": "mock-bench-stream",
+                    "mock": {
+                        "stream_id": "b6-bench",
+                        "mode": "clean",
+                        "event_count": 1024,
+                        "chunk_chars": 4096,
+                    },
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                sock.settimeout(3.0)
+                try:
+                    await asyncio.to_thread(sock.connect, (self.host, self.port))
+                    body = json.dumps(payload).encode("utf-8")
+                    req = (
+                        f"POST /v1/chat/completions HTTP/1.1\r\n"
+                        f"Host: {self.host}:{self.port}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii") + body
+                    await asyncio.to_thread(sock.sendall, req)
+                    # Read headers only, then half-close write side without draining body!
+                    head = bytearray()
+                    while b"\r\n\r\n" not in head:
+                        chunk = await asyncio.to_thread(sock.recv, 256)
+                        self.assertTrue(chunk)
+                        head.extend(chunk)
+                    sock.shutdown(socket.SHUT_WR)
+
+                    sid = payload["mock"]["stream_id"]
+                    stats = await self._wait_stats(
+                        lambda s, k=sid: s["active_connections"] == 0 and k in s["abort_timestamps"],
+                        timeout_s=1.5,
+                    )
+                    self.assertIn(sid, stats["abort_timestamps"])
+                finally:
+                    sock.close()
+
+    async def test_precommit_validation_overflow_surrogate_and_bench_budget(self) -> None:
+        """Regression for B7 & B8: overflow delay_ms, surrogate stream_id, and oversized bench_stream return 400."""
+        # Huge integer delay_ms -> 400 (not uncaught OverflowError).
+        huge_delay = (
+            b'{"model":"mock-custom-sse","mock":{"frames":[{"text":"data: a\\n\\n","delay_ms":'
+            + (b"1" + b"0" * 400)
+            + b"}]}}"
+        )
+        raw_delay = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=huge_delay,
+        )
+        self.assertEqual(split_http_response(raw_delay)[0], 400)
+
+        # Lone surrogate in stream_id -> 400 and does NOT poison /_control/stats or /_control/aborts.
+        bad_sid = b'{"model":"mock-basic","mock":{"stream_id":"\\ud800"}}'
+        raw_sid = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=bad_sid,
+        )
+        self.assertEqual(split_http_response(raw_sid)[0], 400)
+        self.assertEqual(
+            split_http_response(await raw_request(self.host, self.port, "GET", "/_control/stats"))[0],
+            200,
+        )
+        self.assertEqual(
+            split_http_response(await raw_request(self.host, self.port, "GET", "/_control/aborts"))[0],
+            200,
+        )
+
+        # Oversized bench_stream model or estimated payload -> 400 pre-commit.
+        for bad_bench in (
+            {"model": "mock-bench-stream", "mock": {"event_count": 100000, "chunk_chars": 4096}},
+            {"model": "m" * 512, "mock": {"scenario": "bench_stream", "event_count": 4}},
+        ):
+            raw_b = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(bad_bench).encode("utf-8"),
+            )
+            self.assertEqual(split_http_response(raw_b)[0], 400)
+
+    async def test_custom_gate_reset_and_reacquire_increments_generation(self) -> None:
+        gate_id = "custom-reset-reuse"
+        body = json.dumps(
+            {
+                "model": "mock-custom-sse",
+                "mock": {
+                    "gate_id": gate_id,
+                    "barrier": True,
+                    "step_timeout_ms": 4000,
+                    "frames": ["data: f0\n\n", "data: [DONE]\n\n"],
+                },
+            }
+        ).encode("utf-8")
+
+        async def open_stream() -> _IncrementalChunkClient:
+            r, w = await asyncio.open_connection(self.host, self.port)
+            c = _IncrementalChunkClient(r, w)
+            w.write(
+                (
+                    f"POST /v1/chat/completions HTTP/1.1\r\n"
+                    f"Host: {self.host}:{self.port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + body
+            )
+            await w.drain()
+            await c.read_until(b"\r\n\r\n")
+            self.assertEqual(await c.read_one_http_chunk(), b"data: f0\n\n")
+            return c
+
+        c1 = await open_stream()
+        try:
+            st1 = json.loads(
+                split_http_response(
+                    await raw_request(self.host, self.port, "GET", f"/_control/custom/status?id={gate_id}")
+                )[3]
+            )
+            gen1 = st1["generation"]
+            self.assertTrue(st1["active"])
+
+            # Reset the active custom gate -> aborts stream 1.
+            rst = await raw_request(self.host, self.port, "POST", f"/_control/custom/reset?id={gate_id}")
+            self.assertEqual(split_http_response(rst)[0], 200)
+            await self._wait_stats(lambda s: s["active_connections"] == 0)
+        finally:
+            await c1.close()
+
+        # Reacquire the same gate_id -> must get a strictly newer generation and reject old gen1.
+        c2 = await open_stream()
+        try:
+            st2 = json.loads(
+                split_http_response(
+                    await raw_request(self.host, self.port, "GET", f"/_control/custom/status?id={gate_id}")
+                )[3]
+            )
+            gen2 = st2["generation"]
+            self.assertGreater(gen2, gen1)
+            stale_ack = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/_control/custom/ack",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"id": gate_id, "generation": gen1, "seq": 0}).encode("utf-8"),
+            )
+            self.assertEqual(split_http_response(stale_ack)[0], 409)
+            for seq in (0, 1):
+                ok_ack = await raw_request(
+                    self.host,
+                    self.port,
+                    "POST",
+                    "/_control/custom/ack",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"id": gate_id, "generation": gen2, "seq": seq}).encode("utf-8"),
+                )
+                self.assertEqual(split_http_response(ok_ack)[0], 200)
+                if seq == 0:
+                    self.assertEqual(await c2.read_one_http_chunk(), b"data: [DONE]\n\n")
+            self.assertEqual(await c2.read_one_http_chunk(), b"")
+        finally:
+            await c2.close()
 
 
 if __name__ == "__main__":
