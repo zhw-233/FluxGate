@@ -12,8 +12,8 @@ All measurements below were captured on a clean Release (`-O3`) build with a **f
 
 | Field | Value |
 |---|---|
-| **Timestamp (UTC)** | `2027-01-02T09:37:07Z` (paced) / `2027-01-02T09:37:34Z` (unthrottled) |
-| **Git Commit** | `3ffe0093e2bc19bb1b544f29d74b6c6471a2507d` (`git_dirty: false`) |
+| **Timestamp (UTC)** | `2027-01-02T09:54:28Z` (paced) / `2027-01-02T09:54:40Z` (unthrottled) |
+| **Git Commit** | `c898acc32d67c07330409e2d167bcd0454893970` (`git_dirty: false`) |
 | **Build Preset & Flags** | `Release` (`-O3 -DNDEBUG`, single-threaded `asio::io_context`) |
 | **Compiler** | `Apple clang version 21.0.0 (clang-2100.1.1.101)` |
 | **Host OS / Arch** | `macOS-27.2.1-arm64-arm-64bit-Mach-O` (`arm64`) |
@@ -65,20 +65,20 @@ python3 -B tools/bench/run_bench.py \
 
 | Group | Workload | Completed | Failure Rate | TTFT P50 (ms) | TTFT P95 (ms) | TTFT P99 (ms) | E2E P50 (ms) | E2E P95 (ms) | E2E P99 (ms) | Throughput (req/s) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Group 1** — Direct Client -> Mock | `clean` | 120/120 | 0.00% | 1.292 | 1.978 | 1.996 | 142.925 | 154.124 | 154.297 | 101.2 |
-| **Group 2** — FluxGate (`--redact-mode off`) | `clean` | 120/120 | 0.00% | 2.263 | 2.776 | 3.364 | 143.346 | 150.300 | 152.648 | 101.9 |
-| **Group 3A** — FluxGate (`--redact-mode fixed`, `L-1=63B`) | `clean` | 120/120 | 0.00% | **17.313** | 18.617 | 18.782 | 144.238 | 156.070 | 156.523 | 101.2 |
-| **Group 3B** — FluxGate (`--redact-mode state-aware`) | `clean` | 120/120 | 0.00% | **2.482** | 2.901 | 3.092 | 143.513 | 157.579 | 158.276 | 100.6 |
-| **Group 1** — Direct Client -> Mock | `pattern_rich` | 120/120 | 0.00% | 1.292 | 2.027 | 2.146 | 145.721 | 154.040 | 154.543 | 100.0 |
-| **Group 2** — FluxGate (`--redact-mode off`) | `pattern_rich` | 120/120 | 0.00% | 2.277 | 3.624 | 3.664 | 142.577 | 157.604 | 158.580 | 102.0 |
-| **Group 3A** — FluxGate (`--redact-mode fixed`, `L-1=63B`) | `pattern_rich` | 120/120 | 0.00% | **17.134** | 19.778 | 22.103 | 147.748 | 157.051 | 157.523 | 98.7 |
-| **Group 3B** — FluxGate (`--redact-mode state-aware`) | `pattern_rich` | 120/120 | 0.00% | **1.796** | 2.998 | 3.265 | 146.783 | 155.206 | 157.497 | 99.5 |
+| **Group 1** — Direct Client -> Mock | `clean` | 120/120 | 0.00% | 1.397 | 2.067 | 2.187 | 144.040 | 159.199 | 159.560 | 100.3 |
+| **Group 2** — FluxGate (`--redact-mode off`) | `clean` | 120/120 | 0.00% | 1.765 | 3.116 | 3.219 | 144.496 | 156.370 | 156.708 | 101.1 |
+| **Group 3A** — FluxGate (`--redact-mode fixed`, `L-1=63B`) | `clean` | 120/120 | 0.00% | **16.566** | 18.893 | 18.902 | 144.435 | 157.124 | 157.613 | 100.3 |
+| **Group 3B** — FluxGate (`--redact-mode state-aware`) | `clean` | 120/120 | 0.00% | **2.034** | 4.550 | 4.719 | 147.555 | 157.308 | 157.357 | 99.7 |
+| **Group 1** — Direct Client -> Mock | `pattern_rich` | 120/120 | 0.00% | 0.912 | 2.039 | 2.079 | 142.785 | 154.051 | 154.938 | 102.9 |
+| **Group 2** — FluxGate (`--redact-mode off`) | `pattern_rich` | 120/120 | 0.00% | 2.251 | 2.914 | 3.491 | 143.711 | 154.932 | 155.371 | 101.5 |
+| **Group 3A** — FluxGate (`--redact-mode fixed`, `L-1=63B`) | `pattern_rich` | 120/120 | 0.00% | **16.693** | 19.262 | 19.287 | 148.016 | 155.352 | 156.731 | 99.2 |
+| **Group 3B** — FluxGate (`--redact-mode state-aware`) | `pattern_rich` | 120/120 | 0.00% | **1.885** | 3.023 | 3.392 | 146.953 | 158.487 | 158.644 | 98.8 |
 
 **Key Takeaways (Groups 1–3)**:
-- **Proxy pass-through overhead (Group 2 vs. Group 1)**: `+0.971 ms` (`clean`) / `+0.985 ms` (`pattern_rich`) at TTFT P50, with `0.00%` failures across all 240 measured streams (`normal_completion = 272` including 32 warmups).
+- **Proxy pass-through overhead (Group 2 vs. Group 1)**: `+0.368 ms` (`clean`) / `+1.339 ms` (`pattern_rich`) at TTFT P50, with `0.00%` failures across all 240 measured streams (`normal_completion = 272` including 32 warmups).
 - **Fixed vs. State-Aware holdback contrast (Group 3A vs. Group 3B)**:
-  - Under `fixed` (`L - 1 = 63 B`) with 8-byte tokens at `2.0 ms/event`, FluxGate must hold the first 7 tokens (`56 B < 63 B`) until event #8 arrives (`64 B`), adding **`+15.050 ms`** (`clean`) / **`+14.857 ms`** (`pattern_rich`) to TTFT P50 over pass-through.
-  - Under `state-aware` (`hold_depth[u]`), clean leading tokens have `hold_depth == 0` and release immediately on event #1: on `clean`, TTFT P50 adds only **`+0.219 ms`** over pass-through — removing **98.54%** of the **additional TTFT over pass-through** (reducing **total TTFT** by **85.66%**); on `pattern_rich`, TTFT P50 is `1.796 ms` (`-0.481 ms` vs. pass-through, within sub-millisecond loopback scheduling variance — eliminating the `+14.857 ms` fixed-holdback penalty and reducing **total TTFT** by **89.52%**), while producing byte-for-byte identical redacted output.
+  - Under `fixed` (`L - 1 = 63 B`) with 8-byte tokens at `2.0 ms/event`, FluxGate must hold the first 7 tokens (`56 B < 63 B`) until event #8 arrives (`64 B`), adding **`+14.801 ms`** (`clean`) / **`+14.442 ms`** (`pattern_rich`) to TTFT P50 over pass-through.
+  - Under `state-aware` (`hold_depth[u]`), clean leading tokens have `hold_depth == 0` and release immediately on event #1: on `clean`, TTFT P50 adds only **`+0.269 ms`** over pass-through — removing **98.18%** of the **additional TTFT over pass-through** (reducing **total TTFT** by **87.72%**); on `pattern_rich`, TTFT P50 is `1.885 ms` (`-0.366 ms` vs. pass-through, within sub-millisecond loopback scheduling variance — eliminating the `+14.442 ms` fixed-holdback penalty and reducing **total TTFT** by **88.71%**), while producing byte-for-byte identical redacted output.
 
 ### Group 4: Slow Consumers & Active Client Cancellations (Under Active `state-aware` Redaction)
 
@@ -86,8 +86,8 @@ python3 -B tools/bench/run_bench.py \
 |---|---|
 | **Slow consumers completed** | `16 / 16` (`0.00%` failure rate; `close_reasons.normal_completion = 16`, full terminal + oracle verified) |
 | **Active cancellations recorded** | `48 / 48` (`0.00%` failure rate; `close_reasons.client_disconnected = 48`, 0 error close reasons) |
-| **Cancellation teardown latency (client close -> Mock abort)** | P50 = `0.904 ms`, P95 = `1.268 ms`, P99 = `1.300 ms`, max = `1.300 ms` (min `0.335 ms`, mean `0.885 ms`) |
-| **Live FluxGate RSS** (`ps -o rss=` on macOS, isolated thread, requested `25.0 ms`, measured mean `25.292 ms` [min `20.957`, max `33.077`], `13` samples) | baseline = `2,800 KiB` (~2.73 MiB), peak sampled = `3,952 KiB` (~3.86 MiB), final = `3,952 KiB`, `VmHWM` = N/A (macOS; reported on Linux via `/proc/<pid>/status`) |
+| **Cancellation teardown latency (client close -> Mock abort)** | P50 = `0.941 ms`, P95 = `1.251 ms`, P99 = `1.290 ms`, max = `1.290 ms` (min `0.308 ms`, mean `0.910 ms`) |
+| **Live FluxGate RSS** (`ps -o rss=` on macOS, isolated thread, requested `25.0 ms`, measured mean `25.528 ms` [min `19.779`, max `35.059`], `13` samples) | baseline = `2,752 KiB` (~2.69 MiB), peak sampled = `3,936 KiB` (~3.84 MiB), final = `3,936 KiB`, `VmHWM` = N/A (macOS; reported on Linux via `/proc/<pid>/status`) |
 | **Open file descriptors (`GET /stats`)** | idle baseline = `10`, post-run = `10` (exact return to baseline: `true`) |
 | **Concurrency / in-flight recovery** | `peak_in_flight = 16` (all 16 slow consumers concurrently active), post-run `in_flight = 0`, `active_connections = 1` (the `/stats` query itself) |
 | **Configured per-session buffer ceilings** | `max_request_header_bytes = 16,384`, `max_request_body_bytes = 1,048,576`, `max_upstream_header_bytes = 16,384`, `max_error_body_bytes = 65,536`, `max_read_chunk_bytes = 8,192`, `max_sse_event_bytes = 65,536`, `max_in_flight = 64` |
@@ -100,16 +100,16 @@ python3 -B tools/bench/run_bench.py \
 
 | Group | Workload | Completed | Failure Rate | TTFT P50 (ms) | E2E P50 (ms) | E2E P99 (ms) | Throughput (req/s) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Group 1** — Direct Client -> Mock | `clean` | 200/200 | 0.00% | 4.040 | 6.114 | 7.046 | 2,078.0 |
-| **Group 2** — FluxGate (`off`) | `clean` | 200/200 | 0.00% | 4.893 | 5.622 | 7.232 | 2,132.3 |
-| **Group 3A** — FluxGate (`fixed`) | `clean` | 200/200 | 0.00% | 2.197 | 6.443 | 9.492 | 1,930.4 |
-| **Group 3B** — FluxGate (`state-aware`) | `clean` | 200/200 | 0.00% | 2.242 | 6.610 | 10.149 | 1,866.4 |
-| **Group 1** — Direct Client -> Mock | `pattern_rich` | 200/200 | 0.00% | 4.132 | 5.892 | 6.890 | 2,077.3 |
-| **Group 2** — FluxGate (`off`) | `pattern_rich` | 200/200 | 0.00% | 4.997 | 5.729 | 6.887 | 2,146.7 |
-| **Group 3A** — FluxGate (`fixed`) | `pattern_rich` | 200/200 | 0.00% | 2.435 | 5.216 | 8.333 | 2,156.8 |
-| **Group 3B** — FluxGate (`state-aware`) | `pattern_rich` | 200/200 | 0.00% | 2.431 | 5.404 | 8.320 | 2,089.1 |
+| **Group 1** — Direct Client -> Mock | `clean` | 200/200 | 0.00% | 3.936 | 5.833 | 7.168 | 2,070.7 |
+| **Group 2** — FluxGate (`off`) | `clean` | 200/200 | 0.00% | 4.727 | 5.479 | 7.152 | 2,124.6 |
+| **Group 3A** — FluxGate (`fixed`) | `clean` | 200/200 | 0.00% | 2.262 | 6.354 | 10.359 | 1,920.8 |
+| **Group 3B** — FluxGate (`state-aware`) | `clean` | 200/200 | 0.00% | 2.191 | 6.498 | 9.771 | 1,875.7 |
+| **Group 1** — Direct Client -> Mock | `pattern_rich` | 200/200 | 0.00% | 3.769 | 5.544 | 7.281 | 2,076.8 |
+| **Group 2** — FluxGate (`off`) | `pattern_rich` | 200/200 | 0.00% | 4.974 | 5.535 | 6.890 | 2,133.0 |
+| **Group 3A** — FluxGate (`fixed`) | `pattern_rich` | 200/200 | 0.00% | 2.546 | 5.075 | 8.293 | 2,173.3 |
+| **Group 3B** — FluxGate (`state-aware`) | `pattern_rich` | 200/200 | 0.00% | 2.442 | 5.342 | 8.725 | 2,111.8 |
 
-Group 4 in the companion run recorded `16/16` slow consumers completed, `48/48` cancellations aborted (`client_disconnected = 48`, P50 = `0.821 ms`, P95 = `1.162 ms`, P99 = `3.116 ms`), live RSS `2,816 KiB -> 3,952 KiB` (measured mean sampling interval `25.053 ms`, 14 samples), `peak_in_flight = 16`, and exact FD return (`10 -> 10`).
+Group 4 in the companion run recorded `16/16` slow consumers completed, `48/48` cancellations aborted (`client_disconnected = 48`, P50 = `0.831 ms`, P95 = `1.495 ms`, P99 = `3.827 ms`), live RSS `2,816 KiB -> 3,936 KiB` (measured mean sampling interval `25.004 ms`, 14 samples), `peak_in_flight = 16`, and exact FD return (`10 -> 10`).
 
 ---
 
