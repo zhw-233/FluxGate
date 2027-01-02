@@ -2509,7 +2509,7 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             {"model": "mock-bench-stream", "mock": {"event_count": 100000, "chunk_chars": 4096}},
             {"model": "m" * 512, "mock": {"scenario": "bench_stream", "event_count": 4}},
             {"model": "mock-bench-stream", "mock": {"seed": 10**400, "event_count": 100000, "chunk_chars": 1}},
-            {"model": "\x01" * 256, "mock": {"scenario": "bench_stream", "event_count": 100000, "chunk_chars": 1}},
+            {"model": "\x01" * 256, "mock": {"scenario": "bench_stream", "event_count": 24000, "chunk_chars": 1}},
         ):
             raw_b = await raw_request(
                 self.host,

@@ -1007,7 +1007,8 @@ async def run_group4(
             # Phase 4B: Active concurrent client cancellations measuring per-stream teardown latency.
             sem = asyncio.Semaphore(cancel_concurrency)
             close_times: dict[str, float] = {}
-            cancel_errors: list[str] = []
+            stream_errors: dict[str, str] = {}
+            infra_errors: list[str] = []
 
             async def _cancel_one(idx: int) -> None:
                 sid = f"g4-cancel-{idx:04d}"
@@ -1027,27 +1028,30 @@ async def run_group4(
                 )
                 req = build_http_request(fg.port, body)
                 async with sem:
-                    reader, writer = await asyncio.open_connection(HOST, fg.port)
+                    writer: asyncio.StreamWriter | None = None
                     try:
+                        reader, writer = await asyncio.wait_for(
+                            asyncio.open_connection(HOST, fg.port), 5.0
+                        )
                         writer.write(req)
                         await writer.drain()
                         status, _ = await read_http_head(reader)
                         if status != 200:
-                            cancel_errors.append(f"{sid}: HTTP {status}")
+                            stream_errors[sid] = f"{sid}: HTTP {status}"
                             return
                         # Read until first non-empty content chunk so stream is actively streaming & stalled upstream.
                         got_content = False
                         for _ in range(8):
                             chunk = await asyncio.wait_for(read_http_chunk(reader), 5.0)
                             if not chunk:
-                                cancel_errors.append(f"{sid}: unexpected EOF before content")
+                                stream_errors[sid] = f"{sid}: unexpected EOF before content"
                                 return
                             c, _, _ = parse_sse_frame_content(chunk)
                             if c is not None:
                                 got_content = True
                                 break
                         if not got_content:
-                            cancel_errors.append(f"{sid}: did not observe content before cancel")
+                            stream_errors[sid] = f"{sid}: did not observe content before cancel"
                             return
                         # Record exact monotonic time immediately before closing client TCP socket.
                         t_close = time.monotonic()
@@ -1059,24 +1063,25 @@ async def run_group4(
                             if writer.transport is not None:
                                 writer.transport.abort()
                     except Exception as exc:
-                        cancel_errors.append(f"{sid}: {type(exc).__name__}: {exc}")
-                        if writer.transport is not None:
+                        stream_errors[sid] = f"{sid}: {type(exc).__name__}: {exc}"
+                        if writer is not None and writer.transport is not None:
                             writer.transport.abort()
 
             await asyncio.gather(*(_cancel_one(i) for i in range(cancel_streams)))
 
-            # Poll for abort timestamps without aborting failure collection on partial timeout/transport errors.
+            # Poll for abort timestamps without aborting failure collection on any poll/transport error.
             try:
                 aborts_resp = await poll_until(
                     lambda: http_get_json(mock.port, "/_control/aborts"),
                     lambda d: all(sid in d["aborts"] for sid in close_times),
                     timeout=5.0,
                 )
-            except (RuntimeError, asyncio.TimeoutError, OSError) as exc:
-                cancel_errors.append(f"aborts_poll: {type(exc).__name__}: {exc}")
+            except Exception as exc:
+                infra_errors.append(f"aborts_poll: {type(exc).__name__}: {exc}")
                 try:
                     aborts_resp = await http_get_json(mock.port, "/_control/aborts")
-                except (RuntimeError, asyncio.TimeoutError, OSError):
+                except Exception as exc2:
+                    infra_errors.append(f"aborts_fetch: {type(exc2).__name__}: {exc2}")
                     aborts_resp = {"aborts": {}}
 
             try:
@@ -1085,8 +1090,8 @@ async def run_group4(
                     lambda s: s["active_connections"] == 0,
                     timeout=5.0,
                 )
-            except (RuntimeError, asyncio.TimeoutError, OSError):
-                pass
+            except Exception as exc:
+                infra_errors.append(f"mock_stats_poll: {type(exc).__name__}: {exc}")
             try:
                 post_stats = await poll_until(
                     lambda: http_get_json(fg.port, "/stats"),
@@ -1097,10 +1102,12 @@ async def run_group4(
                     ),
                     timeout=5.0,
                 )
-            except (RuntimeError, asyncio.TimeoutError, OSError):
+            except Exception as exc:
+                infra_errors.append(f"proxy_stats_poll: {type(exc).__name__}: {exc}")
                 try:
                     post_stats = await http_get_json(fg.port, "/stats")
-                except (RuntimeError, asyncio.TimeoutError, OSError):
+                except Exception as exc2:
+                    infra_errors.append(f"proxy_stats_fetch: {type(exc2).__name__}: {exc2}")
                     post_stats = {
                         "open_fds": -1,
                         "peak_in_flight": 0,
@@ -1119,21 +1126,22 @@ async def run_group4(
         )
 
         teardown_ms: list[float] = []
-        aborts_map = aborts_resp.get("aborts", {})
+        aborts_map = aborts_resp.get("aborts", {}) if isinstance(aborts_resp, dict) else {}
         for sid, t_close in close_times.items():
             abort_ts = aborts_map.get(sid)
             if abort_ts is None:
-                cancel_errors.append(f"{sid}: missing abort timestamp")
+                stream_errors.setdefault(sid, f"{sid}: missing abort timestamp")
             else:
                 delta_ms = (float(abort_ts) - t_close) * 1000.0
                 if delta_ms < 0.0:
-                    cancel_errors.append(
-                        f"{sid}: abort timestamp preceded client close ({delta_ms:.3f} ms)"
+                    stream_errors.setdefault(
+                        sid, f"{sid}: abort timestamp preceded client close ({delta_ms:.3f} ms)"
                     )
                 else:
                     teardown_ms.append(delta_ms)
 
-        post_open_fds = int(post_stats["open_fds"])
+        failed_cancels = len(stream_errors)
+        post_open_fds = int(post_stats.get("open_fds", -1))
         return {
             "slow_consumers": {
                 "attempted": slow_streams,
@@ -1147,12 +1155,13 @@ async def run_group4(
             "cancellations": {
                 "attempted": cancel_streams,
                 "recorded_aborts": len(teardown_ms),
-                "failed": len(cancel_errors),
-                "failure_rate": round(len(cancel_errors) / cancel_streams, 6)
+                "failed": failed_cancels,
+                "failure_rate": round(failed_cancels / cancel_streams, 6)
                 if cancel_streams
                 else 0.0,
                 "teardown_latency_ms": summarize_latencies(teardown_ms),
-                "sample_errors": cancel_errors[:5],
+                "sample_errors": list(stream_errors.values())[:5],
+                "infra_errors": infra_errors[:5],
             },
             "resources": {
                 "rss_method": sampler.method or rss_method,
@@ -1386,6 +1395,9 @@ def validate_result_schema_and_correctness(report: dict[str, Any]) -> None:
     g4 = groups["group4_backpressure_cancel"]
     assert g4["slow_consumers"]["failed"] == 0, f"group4 slow failed: {g4['slow_consumers']}"
     assert g4["cancellations"]["failed"] == 0, f"group4 cancel failed: {g4['cancellations']}"
+    assert not g4["cancellations"].get("infra_errors"), (
+        f"group4 infra errors: {g4['cancellations'].get('infra_errors')}"
+    )
     assert g4["cancellations"]["teardown_latency_ms"]["count"] == g4["cancellations"]["attempted"]
     res = g4["resources"]
     assert res["open_fds_returned_to_baseline"] is True, f"FDs did not return to baseline: {res}"
@@ -1478,7 +1490,7 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
         "## Group 4: Slow Consumers & Active Client Cancellations",
         "",
         f"- **Slow consumers**: {g4['slow_consumers']['completed']}/{g4['slow_consumers']['attempted']} completed (failure rate {g4['slow_consumers']['failure_rate'] * 100:.2f}%)",
-        f"- **Active cancellations**: {g4['cancellations']['recorded_aborts']}/{g4['cancellations']['attempted']} aborted cleanly (failure rate {g4['cancellations']['failure_rate'] * 100:.2f}%, `client_disconnected={res['close_reasons']['client_disconnected']}`)",
+        f"- **Active cancellations**: {g4['cancellations']['recorded_aborts']}/{g4['cancellations']['attempted']} aborted cleanly (failure rate {g4['cancellations']['failure_rate'] * 100:.2f}%, `client_disconnected={res['close_reasons'].get('client_disconnected', 'N/A')}`)",
         f"- **Cancellation teardown latency (client close -> Mock abort)**: "
         f"P50=`{_fmt_ms(td['p50_ms'])} ms`, P95=`{_fmt_ms(td['p95_ms'])} ms`, P99=`{_fmt_ms(td['p99_ms'])} ms`, max=`{_fmt_ms(td['max_ms'])} ms`",
         f"- **Live FluxGate RSS** (`{res['rss_method']}`, requested `{res['rss_requested_interval_ms']} ms`, "
@@ -1547,11 +1559,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Always emit JSON/Markdown reports BEFORE asserting zero failures so any
     # non-zero failure run still persists its complete diagnostic record.
-    md = format_markdown_summary(report)
     if args.output_json:
         out_json = Path(args.output_json)
         out_json.parent.mkdir(parents=True, exist_ok=True)
         out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    md = format_markdown_summary(report)
     if args.output_md:
         out_md = Path(args.output_md)
         out_md.parent.mkdir(parents=True, exist_ok=True)

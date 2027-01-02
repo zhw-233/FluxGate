@@ -1504,7 +1504,15 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(resp_fixed.complete)
         self.assertNotIn(b"[DONE]", resp_fixed.body)
         self.assertNotIn(b"pass", resp_fixed.body)
-        self.assertIn(b"ok-", resp_fixed.body)
+        fixed_events = parse_sse_wire_stream(resp_fixed.body, allow_incomplete_tail=True)
+        fixed_text = "".join(
+            json.loads(ev.data_payload)["choices"][0]["delta"].get("content", "")
+            for ev in fixed_events
+            if ev.data_payload and ev.data_payload != "[DONE]"
+        )
+        # Fixed holdback holds 7 bytes ("456pass") of the 14-byte stream, releasing exact prefix "ok-0123".
+        self.assertEqual(fixed_text, "ok-0123")
+        self.assertNotIn("pass", fixed_text)
 
     async def test_fail_closed_adversarial_json_envelope_and_incomplete_sse(self) -> None:
         port, _, _, _ = await self.start_proxy_instance(

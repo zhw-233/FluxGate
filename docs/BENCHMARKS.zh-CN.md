@@ -48,7 +48,7 @@ python3 -B tools/bench/run_bench.py \
   - `clean` 负载：确定性纯小写文本，**0** 次词典命中（隔离长词典下正常流量上的滞留延迟）。
   - `pattern_rich` 负载：与 `clean` 保持完全相同的事件数与逐事件字节长度，尝试每 `8` 条事件跨事件边界插入敏感词（`pattern_every_attempted = 8`）；在 `seed = 20270301` 下实际成功无重叠嵌入 **6** 处跨事件命中（边界 8、24、32、40、48、56；边界 16 因前一条 64 字节模式防重叠保护而被跳过）。
 - **第 4 组控制变量**（独立全新 `--redact-mode state-aware` 进程，`warmup = 0` 以在无业务流量前采集精确空闲 `open_fds` 与 `baseline_rss_kib`，`interval_ms = 0.0`）：
-  - 阶段 4A（慢消费者）：在独立的 16 线程 `ThreadPoolExecutor`（`slow_concurrency = 16`）中并发运行 `16` 条阻塞套接字（`SO_RCVBUF = 4096`），首帧后暂停 `150 ms`、此后每 4 块暂停 `5 ms` 慢速消费与第 1–3 组相同的 `64 × 8 B` `pattern_rich` 负载（验证 16 路并发在途 `peak_in_flight = 16` 下的实时 RSS 与 FD 回收；需说明 `64 × 8 B` 总线缆体量可被内核套接字缓冲吸收，因此持续多 MiB 上游 TCP 背压停滞与无损恢复由 `e2e_redaction_diff::test_redaction_backpressure_stall_and_resume_with_oracle` 在 `2,048 × 1 KiB` 负载上独立实证）。
+  - 阶段 4A（慢消费者）：在独立的 16 线程 `ThreadPoolExecutor`（`slow_concurrency = 16`）中并发运行 `16` 条阻塞套接字（`SO_RCVBUF = 4096`），首帧后暂停 `150 ms`、此后每 4 块暂停 `5 ms` 慢速消费与第 1–3 组相同的 `64 × 8 B` `pattern_rich` 负载（验证 16 路并发在途 `peak_in_flight = 16` 下的实时 RSS 与 FD 回收；需说明 `64 × 8 B` 原始文本负载可被内核套接字缓冲吸收，因此持续多 MiB 上游 TCP 背压停滞与无损恢复由 `e2e_redaction_diff::test_redaction_backpressure_stall_and_resume_with_oracle` 在 `2,048 × 1 KiB` 负载上独立实证）。
   - 阶段 4B（主动取消）：`48` 次并发取消（`cancel_concurrency = 8`），每条携带唯一 `stream_id`（`bench_stream` `clean`，`stall_after_events = 2`、`stall_ms = 10000`），收到首条非空内容后立即关闭客户端套接字。
   - 独立 RSS 采样线程：专用操作系统线程独立于 `asyncio` 事件循环与慢消费者线程池按 `25.0 ms` 请求周期轮询实时 RSS，并记录实测采样间隔。
 - **各组校验范围说明**：
