@@ -2522,12 +2522,19 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(split_http_response(raw_b)[0], 400)
 
-        # Regression for B3: close_delimited cannot simulate abnormal HTTP truncation (must reject 400 pre-commit).
+        # Regression for B3: close_delimited cannot simulate abnormal HTTP truncation or barrier timeout (400 pre-commit).
         for bad_close_abort in (
             {"frames": ["data: pass\n\n", "data: word\n\n"], "close_delimited": True, "abort_after_frames": 1},
             {"frames": ["data: pass\n\n"], "close_delimited": True, "finish_http": False},
             {"frames": ["data: pass\n\n"], "close_delimited": True, "abort_mid_chunk": True},
             {"frames": ["data: pass\n\n"], "close_delimited": True, "abort_raw_hex": "deadbeef"},
+            {"frames": ["data: pass\n\n"], "close_delimited": True, "abort_raw_hex": ""},
+            {"frames": ["data: pass\n\n"], "close_delimited": True, "abort_raw_hex": "   "},
+            {"frames": ["data: pass\n\n", "data: word\n\n"], "close_delimited": True, "barrier": True},
+            {
+                "frames": [{"text": "data: pass\n\n", "barrier": True}, "data: word\n\n"],
+                "close_delimited": True,
+            },
         ):
             raw_ca = await raw_request(
                 self.host,
@@ -2698,6 +2705,32 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         for gate in self.server._custom_gates.values():
             self.assertFalse(gate.active)
             self.assertEqual(gate.events, {})
+
+    async def test_fragmented_custom_sse_counts_custom_events_written(self) -> None:
+        await raw_request(self.host, self.port, "POST", "/_control/reset")
+        body = json.dumps(
+            {
+                "model": "mock-custom-sse",
+                "mock": {
+                    "frames": ["data: first\n\n", "data: [DONE]\n\n"],
+                    "fragment": True,
+                    "seed": 7,
+                    "min_chunk": 1,
+                    "max_chunk": 3,
+                },
+            }
+        ).encode("utf-8")
+        raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=body,
+        )
+        self.assertEqual(split_http_response(raw)[0], 200)
+        st = await self._wait_stats(lambda s: s["active_connections"] == 0)
+        self.assertEqual(st["custom_events_written"], 2)
 
 
 if __name__ == "__main__":

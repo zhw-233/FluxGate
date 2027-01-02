@@ -357,11 +357,11 @@ async def _read_chunk_with_partial(reader: asyncio.StreamReader) -> tuple[bytes 
     try:
         data = await reader.readexactly(size)
     except asyncio.IncompleteReadError as exc:
-        return None, exc.partial
+        return None, exc.partial or line
     try:
         crlf = await reader.readexactly(2)
     except asyncio.IncompleteReadError as exc:
-        return None, data + exc.partial
+        return None, (data + exc.partial) or line
     if crlf != b"\r\n":
         raise ValueError("missing chunk CRLF")
     if size == 0:
@@ -850,16 +850,32 @@ def assert_fail_closed_response(
         except ValueError as exc:
             tc.fail(f"{prefix}invalid JSON in emitted event: {exc}")
         tc.assertIsInstance(obj, dict, f"{prefix}emitted payload must be a JSON object")
+        has_choices = "choices" in obj
         choices = obj.get("choices")
+        if has_choices:
+            tc.assertIsInstance(choices, list, f"{prefix}choices must be a list when present: {obj!r}")
+        usage = obj.get("usage")
+        if usage is not None:
+            tc.assertIsInstance(usage, dict, f"{prefix}usage must be an object when non-null: {obj!r}")
         if isinstance(choices, list) and len(choices) == 1:
             ch0 = choices[0]
             tc.assertIsInstance(ch0, dict, f"{prefix}choice must be object")
             delta = ch0.get("delta")
             tc.assertIsInstance(delta, dict, f"{prefix}delta must be object")
+            for dkey, dval in delta.items():
+                if dval is not None:
+                    tc.assertIn(dkey, ("role", "content"), f"{prefix}unsupported delta field {dkey!r}: {obj!r}")
+                    tc.assertIsInstance(dval, str, f"{prefix}delta.{dkey} must be string: {obj!r}")
+            finish_reason = ch0.get("finish_reason")
+            if finish_reason is not None:
+                tc.assertIsInstance(finish_reason, str, f"{prefix}finish_reason must be string: {obj!r}")
             content = delta.get("content")
             if content is not None:
-                tc.assertIsInstance(content, str, f"{prefix}delta.content must be string or null")
                 pieces.append(content)
+        elif usage is not None and (not has_choices or choices == []):
+            pass
+        else:
+            tc.fail(f"{prefix}unexpected emitted JSON envelope on abort: {obj!r}")
     decoded_text = "".join(pieces)
     tc.assertEqual(
         decoded_text,
@@ -943,6 +959,26 @@ class RedactionHelperTests(unittest.TestCase):
         self.assertFalse(resp.complete)
         self.assertEqual(resp.partial_tail, leak_ev)
         self.assertIn(b"pass", resp.body)
+
+        # Truncated chunk-size headers (e.g. `0\r\n` or `15\r\n` followed by EOF) must retain non-empty partial_tail.
+        head = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream; charset=utf-8\r\n"
+            b"Cache-Control: no-cache\r\n"
+            b"Connection: close\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+        )
+        for truncated_hdr in (b"0\r\n", b"15\r\n"):
+            with self.subTest(truncated_hdr=truncated_hdr):
+                async def run_hdr(raw_hdr: bytes = truncated_hdr) -> Response:
+                    r = asyncio.StreamReader()
+                    r.feed_data(head + raw_hdr)
+                    r.feed_eof()
+                    return await read_response(r)
+
+                r_hdr = asyncio.run(run_hdr())
+                self.assertFalse(r_hdr.complete)
+                self.assertEqual(r_hdr.partial_tail, truncated_hdr)
 
     def test_verifier_rejects_swapped_finish_and_usage_order(self) -> None:
         """Regression for B4: verifier must enforce StreamingContent -> Finished -> UsageSeen -> DoneSeen."""
@@ -1049,6 +1085,39 @@ class RedactionHelperTests(unittest.TestCase):
             (
                 "nonempty-http-partial-tail",
                 Response(200, headers, ok_chunk + pa_chunk, [ok_chunk], False, pa_chunk),
+            ),
+            (
+                "multi-choice-escaped-leak",
+                Response(
+                    200,
+                    headers,
+                    ok_chunk + b'data: {"choices":[{"delta":{"content":"\\u0070ass"}},{"delta":{}}]}\n\n',
+                    [ok_chunk, b'data: {"choices":[{"delta":{"content":"\\u0070ass"}},{"delta":{}}]}\n\n'],
+                    False,
+                    b"",
+                ),
+            ),
+            (
+                "multi-choice-split-pa-ss",
+                Response(
+                    200,
+                    headers,
+                    ok_chunk + b'data: {"choices":[{"delta":{"content":"pa"}},{"delta":{"content":"ss"}}]}\n\n',
+                    [ok_chunk, b'data: {"choices":[{"delta":{"content":"pa"}},{"delta":{"content":"ss"}}]}\n\n'],
+                    False,
+                    b"",
+                ),
+            ),
+            (
+                "null-choices-int-usage-on-abort",
+                Response(
+                    200,
+                    headers,
+                    ok_chunk + b'data: {"choices":null,"usage":1}\n\n',
+                    [ok_chunk, b'data: {"choices":null,"usage":1}\n\n'],
+                    False,
+                    b"",
+                ),
             ),
         ):
             with self.subTest(case=bad_label):
@@ -1757,6 +1826,26 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                 [*safe_then_held, {"hex": b"event: \xff\n\n".hex()}],
                 False,
             ),
+            (
+                "non_string_finish_reason_bool",
+                [*safe_then_held, 'data: {"choices":[{"delta":{},"finish_reason":false}]}\n\n'],
+                False,
+            ),
+            (
+                "non_string_finish_reason_int",
+                [*safe_then_held, 'data: {"choices":[{"delta":{},"finish_reason":0}]}\n\n'],
+                False,
+            ),
+            (
+                "non_string_finish_reason_obj",
+                [*safe_then_held, 'data: {"choices":[{"delta":{},"finish_reason":{}}]}\n\n'],
+                False,
+            ),
+            (
+                "non_string_finish_reason_array",
+                [*safe_then_held, 'data: {"choices":[{"delta":{},"finish_reason":[]}]}\n\n'],
+                False,
+            ),
         ]
 
         for name, frames, allow_prior_done in adversarial_cases:
@@ -1786,6 +1875,39 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                     after["close_reasons"]["redaction_error"] - before["close_reasons"]["redaction_error"],
                     1,
                     f"{name}: expected redaction_error delta == 1",
+                )
+
+        # Also verify non-string finish_reason fails closed in fixed mode without leaking held "pass".
+        fixed_port, _, _, _ = await self.start_proxy_instance(
+            "--redact-mode", "fixed", "--redact-word", "password"
+        )
+        for label, bad_val in (("bool", "false"), ("int", "0"), ("obj", "{}"), ("arr", "[]")):
+            with self.subTest(mode="fixed", finish_reason=label):
+                before_f = await self.proxy_stats(fixed_port)
+                resp_f = await exchange(
+                    fixed_port,
+                    request(
+                        fixed_port,
+                        chat_body(
+                            "custom_sse",
+                            frames=[
+                                make_chunk_sse(content="pass"),
+                                f'data: {{"choices":[{{"delta":{{}},"finish_reason":{bad_val}}}]}}\n\n',
+                            ],
+                        ),
+                    ),
+                    timeout=5.0,
+                )
+                self.assert_stream_head(resp_f.status, resp_f.headers)
+                assert_fail_closed_response(
+                    self, resp_f, expected_text="", label=f"fixed-bad-finish-{label}"
+                )
+                await poll_until(
+                    lambda: self.proxy_stats(fixed_port),
+                    lambda s: s["in_flight"] == 0
+                    and s["close_reasons"]["redaction_error"]
+                    == before_f["close_reasons"]["redaction_error"] + 1,
+                    timeout=3.0,
                 )
 
     async def test_stream_start_bom_edge_cases(self) -> None:

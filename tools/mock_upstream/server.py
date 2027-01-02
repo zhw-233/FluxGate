@@ -2889,12 +2889,6 @@ class MockUpstreamServer:
                 raise ValueError("custom_sse total frame bytes exceed 32 MiB cap")
 
         should_abort = (not finish_http) or (abort_after_frames is not None)
-        if close_delimited and (should_abort or abort_mid_chunk or bool(abort_raw_bytes)):
-            raise ValueError(
-                "close_delimited cannot be combined with abort_after_frames, "
-                "finish_http=false, abort_mid_chunk, or abort_raw_hex because "
-                "TCP EOF signals normal HTTP completion on close-delimited responses"
-            )
         frames_to_send = (
             parsed_frames[:abort_after_frames]
             if abort_after_frames is not None
@@ -2904,6 +2898,14 @@ class MockUpstreamServer:
             (f.barrier if f.barrier is not None else default_barrier) for f in frames_to_send
         ]
         any_barrier = any(frame_has_barrier)
+        if close_delimited and (
+            should_abort or abort_mid_chunk or (abort_raw_hex is not None) or any_barrier
+        ):
+            raise ValueError(
+                "close_delimited cannot be combined with abort_after_frames, "
+                "finish_http=false, abort_mid_chunk, abort_raw_hex, or barrier "
+                "because TCP EOF signals normal HTTP completion on close-delimited responses"
+            )
 
         headers = (
             self._sse_close_delimited_headers(content_type)
@@ -2970,11 +2972,29 @@ class MockUpstreamServer:
         try:
             # Fast whole-stream fragmented path (no per-frame barriers or per-frame delays).
             if fragment and not any_barrier and all(f.delay_ms == 0.0 for f in frames_to_send):
-                full_sse = prefix_bytes + b"".join(f.data for f in frames_to_send)
+                sse_parts: list[bytes] = []
+                frame_sse_ends: list[int] = []
+                sse_cursor = 0
+                pending_prefix = prefix_bytes
+                for frame in frames_to_send:
+                    payload = pending_prefix + frame.data
+                    pending_prefix = b""
+                    if payload:
+                        sse_parts.append(payload)
+                        sse_cursor += len(payload)
+                        frame_sse_ends.append(sse_cursor)
+                if pending_prefix:
+                    sse_parts.append(pending_prefix)
+                    sse_cursor += len(pending_prefix)
+                full_sse = b"".join(sse_parts)
                 wire_parts = [headers]
+                frame_wire_ends: list[int] = []
+                wire_cursor = len(headers)
                 if full_sse:
                     if close_delimited:
                         wire_parts.append(full_sse)
+                        for sse_end in frame_sse_ends:
+                            frame_wire_ends.append(wire_cursor + sse_end)
                     else:
                         http_chunks = slice_with_mandatory_splits(
                             full_sse,
@@ -2983,8 +3003,20 @@ class MockUpstreamServer:
                             min_step=1,
                             max_step=max(19, max_chunk * 3),
                         )
+                        sse_pos = 0
+                        ev_cursor = 0
                         for payload in http_chunks:
-                            wire_parts.append(encode_http_chunk(payload))
+                            encoded = encode_http_chunk(payload)
+                            hdr_len = len(encoded) - len(payload) - 2
+                            chunk_start = wire_cursor
+                            wire_parts.append(encoded)
+                            wire_cursor += len(encoded)
+                            sse_next = sse_pos + len(payload)
+                            while ev_cursor < len(frame_sse_ends) and frame_sse_ends[ev_cursor] <= sse_next:
+                                rel = frame_sse_ends[ev_cursor] - sse_pos
+                                frame_wire_ends.append(chunk_start + hdr_len + rel)
+                                ev_cursor += 1
+                            sse_pos = sse_next
                 if should_abort:
                     if abort_raw_bytes:
                         wire_parts.append(abort_raw_bytes)
@@ -3004,6 +3036,8 @@ class MockUpstreamServer:
                 tracker.mark_entered()
                 delay_s = delay_ms / 1000.0
                 last_idx = len(slices) - 1
+                wire_written = 0
+                ev_recorded = 0
                 for idx, piece in enumerate(slices):
                     if eof_task is not None and (eof_task.done() or reader.at_eof()):
                         tracker.mark_aborted()
@@ -3012,6 +3046,10 @@ class MockUpstreamServer:
                     if not await drain_or_eof(is_terminal=(not should_abort and idx == last_idx)):
                         tracker.mark_aborted()
                         return
+                    wire_written += len(piece)
+                    while ev_recorded < len(frame_wire_ends) and wire_written >= frame_wire_ends[ev_recorded]:
+                        tracker.record_custom_event()
+                        ev_recorded += 1
                     if idx < last_idx:
                         if delay_s > 0:
                             if not await sleep_or_eof(delay_s):

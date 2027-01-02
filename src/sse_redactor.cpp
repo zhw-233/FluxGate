@@ -244,6 +244,10 @@ bool SseJsonRedactor::prepare_choice(Json chunk) {
   if (!choice.is_object()) {
     return false;
   }
+  const bool finish = present(choice, "finish_reason");
+  if (finish && !choice["finish_reason"].is_string()) {
+    return false;
+  }
   if (choice.contains("index")) {
     const auto& number = choice["index"];
     if (!number.is_number_integer() ||
@@ -268,7 +272,6 @@ bool SseJsonRedactor::prepare_choice(Json chunk) {
   }
   const bool role = present(delta, "role");
   const bool usage = present(chunk, "usage");
-  const bool finish = present(choice, "finish_reason");
   if (!finish || !event_.input.empty() || role) {
     for (const auto* key : {"id", "object", "created", "model"}) {
       if (chunk.contains(key)) {
@@ -372,6 +375,7 @@ bool SseJsonRedactor::pull_piece() {
   if (piece_offset_ < piece_.size()) {
     return true;
   }
+  piece_.clear();
   piece_offset_ = 0;
   return read_piece(stream_, phase_, event_.offset, piece_);
 }
@@ -461,11 +465,12 @@ SseJsonRedactor::Status SseJsonRedactor::emit(std::string& out) {
     return Status::Frame;
   }
   if (phase_ == Phase::Feed || phase_ == Phase::Flush) {
-    if (pull_piece() || event_.force_delta) {
-      return pack_delta(out);
-    }
+    const bool has_piece = pull_piece();
     if (status_ == Status::RedactionError) {
       return status_;
+    }
+    if (has_piece || event_.force_delta) {
+      return pack_delta(out);
     }
   }
   if (phase_ == Phase::Standalone) {

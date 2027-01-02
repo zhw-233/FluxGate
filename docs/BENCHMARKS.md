@@ -96,7 +96,7 @@ python3 -B tools/bench/run_bench.py \
 
 ## 3. Companion Unthrottled Loopback Throughput Run (`interval_ms = 0.0`, Concurrency = 16)
 
-20 excluded warmup requests followed by **200 measured requests** per group/workload with zero inter-event delay (`64` content events + `role` + `finish_reason` + `[DONE]` = `67` SSE frames/stream).
+20 excluded warmup requests followed by **200 measured requests** per group/workload with zero inter-event delay (upstream workload: `64` content events + `role` + `finish_reason` + `[DONE]` = `67` upstream SSE frames/stream; downstream frame counts vary under redaction holdback/suppression).
 
 | Group | Workload | Completed | Failure Rate | TTFT P50 (ms) | E2E P50 (ms) | E2E P99 (ms) | Throughput (req/s) |
 |---|---|---:|---:|---:|---:|---:|---:|

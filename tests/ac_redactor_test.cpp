@@ -671,6 +671,25 @@ TEST(SseJsonRedactorTest, TightFlushExpandsNestedMatchesOneFrameAtATime) {
   }
 }
 
+TEST(SseJsonRedactorTest, RejectsNonStringFinishReasonBeforeFlushingHeldText) {
+  const auto ac = compile({"password"});
+  for (auto mode : {fixed, aware}) {
+    for (const auto* bad_finish : {"false", "0", "{}", "[]"}) {
+      SCOPED_TRACE(bad_finish);
+      SseJsonRedactor r(ac, mode, "***", 512);
+      ASSERT_TRUE(frames(r, content("pass")).empty());
+      expect_error(r,
+                   make_data(std::string(R"({"choices":[{"delta":{},"finish_reason":)") +
+                             bad_finish + R"(}]})"),
+                   Status::RedactionError);
+      r.finish_stream();
+      std::string frame;
+      EXPECT_EQ(r.next_frame(frame), Status::RedactionError);
+      EXPECT_TRUE(frame.empty());
+    }
+  }
+}
+
 TEST(SseJsonRedactorTest, RoleOnlyFitsWithoutSyntheticContentAndIndexUsesFullIntegerRange) {
   const auto role = make_data(R"({"choices":[{"delta":{"role":"assistant"}}]})");
   SseJsonRedactor r(compile({"password"}), aware, "***", role.size());
