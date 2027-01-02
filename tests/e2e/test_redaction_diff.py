@@ -632,12 +632,15 @@ def generate_fuzz_case(
     last_content_idx = len(content_pieces) - 1
     for idx, piece in enumerate(content_pieces):
         # Randomly insert comment-only or metadata-only frames mid-stream.
+        # Use one consistent EOL per blank-line boundary so '\r' + '\n' never collapses into CRLF.
         if rng.random() < 0.22:
-            frames.append(f": keepalive-{seed}-{idx}{random_eol()}{random_eol()}")
+            eol = random_eol()
+            frames.append(f": keepalive-{seed}-{idx}{eol}{eol}")
             comment_only_count += 1
         if rng.random() < 0.15:
             ev_name = f"ping-{idx}"
-            frames.append(f"event: {ev_name}{random_eol()}retry: 1500{random_eol()}{random_eol()}")
+            eol = random_eol()
+            frames.append(f"event: {ev_name}{eol}retry: 1500{eol}{eol}")
             metadata_only_count += 1
 
         meta: list[str] = []
@@ -814,27 +817,47 @@ class RedactionHelperTests(unittest.TestCase):
             parse_single_sse_frame(b"data: \xff\n\n")
 
     def test_fuzz_generator_produces_valid_bounded_sse_json(self) -> None:
-        patterns = ["a", "aa", "abc", "你好", "😀"]
-        for seed in range(3000, 3030):
-            case = generate_fuzz_case(seed, patterns)
-            raw_stream = (bytes.fromhex(case.prefix_hex) if case.prefix_hex else b"") + b"".join(
-                f.encode("utf-8") if isinstance(f, str) else bytes.fromhex(f["hex"])
-                for f in case.frames
-            )
-            for frame in case.frames:
-                raw_len = len(frame.encode("utf-8")) if isinstance(frame, str) else len(bytes.fromhex(frame["hex"]))
-                self.assertLessEqual(raw_len, 384, f"seed={seed} input frame exceeds 384B: {raw_len}")
-            events = parse_sse_wire_stream(raw_stream)
-            reconstructed: list[str] = []
-            for ev in events:
-                if ev.data_payload and ev.data_payload != "[DONE]":
-                    obj = json.loads(ev.data_payload)
-                    choices = obj.get("choices")
-                    if isinstance(choices, list) and len(choices) == 1:
-                        c = choices[0].get("delta", {}).get("content")
-                        if isinstance(c, str):
-                            reconstructed.append(c)
-            self.assertEqual("".join(reconstructed), case.full_text, f"seed={seed}")
+        profile_specs = [
+            (["ab", "abc", "abcd", "bc", "bd", "password", "pass"], 1000, 30, 65536),
+            (["#secret-hash", "敏感词", "password", "🚀🎉", "--dash-pat"], 2000, 30, 65536),
+            (["a", "aa", "abc", "你好", "😀"], 3000, 30, 384),
+            (["0123456789abcdef", "café-αβγ", "pass", "word"], 4000, 30, 512),
+        ]
+        for patterns, seed_base, count, max_bytes in profile_specs:
+            for seed in range(seed_base, seed_base + count):
+                case = generate_fuzz_case(seed, patterns)
+                raw_stream = (bytes.fromhex(case.prefix_hex) if case.prefix_hex else b"") + b"".join(
+                    f.encode("utf-8") if isinstance(f, str) else bytes.fromhex(f["hex"])
+                    for f in case.frames
+                )
+                for frame in case.frames:
+                    raw_len = (
+                        len(frame.encode("utf-8"))
+                        if isinstance(frame, str)
+                        else len(bytes.fromhex(frame["hex"]))
+                    )
+                    self.assertLessEqual(
+                        raw_len, max_bytes, f"seed={seed} input frame exceeds {max_bytes}B: {raw_len}"
+                    )
+                events = parse_sse_wire_stream(raw_stream)
+                reconstructed: list[str] = []
+                comment_only = 0
+                metadata_only = 0
+                for ev in events:
+                    if not ev.has_any_field:
+                        comment_only += 1
+                    elif ev.data_payload is None:
+                        metadata_only += 1
+                    elif ev.data_payload != "[DONE]":
+                        obj = json.loads(ev.data_payload)
+                        choices = obj.get("choices")
+                        if isinstance(choices, list) and len(choices) == 1:
+                            c = choices[0].get("delta", {}).get("content")
+                            if isinstance(c, str):
+                                reconstructed.append(c)
+                self.assertEqual("".join(reconstructed), case.full_text, f"seed={seed}")
+                self.assertEqual(comment_only, case.expected_comment_only_count, f"seed={seed}")
+                self.assertEqual(metadata_only, case.expected_metadata_only_count, f"seed={seed}")
 
 
 # ---------------------------------------------------------------------------
