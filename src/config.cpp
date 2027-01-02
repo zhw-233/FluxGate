@@ -135,8 +135,9 @@ struct Dictionary {
       throw std::invalid_argument("invalid --redact-words-file path");
     }
     // Distinguish a read error (including a directory on macOS) from clean EOF.
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
-        std::fopen(std::string(path).c_str(), "rb"), &std::fclose);
+    const auto close_file = [](std::FILE* stream) noexcept { std::fclose(stream); };
+    std::unique_ptr<std::FILE, decltype(close_file)> file(
+        std::fopen(std::string(path).c_str(), "rb"), close_file);
     if (!file) {
       throw std::invalid_argument("cannot open --redact-words-file");
     }
