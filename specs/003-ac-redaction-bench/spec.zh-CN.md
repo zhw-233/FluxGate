@@ -102,7 +102,7 @@
 
 6. **4 组自对照压测套件与报告（`tools/bench/run_bench.py`、`docs/BENCHMARKS*.md`）**：
    - 零第三方依赖 Python 压测脚本，支持 `--fluxgate-bin`、`--output-json`、`--output-md` 与 `--quick`（有界快速冒烟模式，注册进 CTest，在 Debug 与 ASan/UBSan 下校验正确性与输出结构，不设脆弱延迟阈值）。
-   - 在 Release（`-O3`）构建下对全部 4 组采用**完全相同的确定性控制条件**（固定 token 序列、词典、事件数、发送节奏、并发数、排除在统计外的预热轮次，且**每组启动全新 FluxGate 进程**，同时覆盖**无命中长词典常规文本**与**高密度跨事件命中文本**）：
+   - 在 Release（`-O3`）构建下对第 1–3 组采用**完全相同的确定性控制条件**（固定 token 序列、词典、事件数、发送节奏、并发数、排除在统计外的预热轮次，且**每组启动全新 FluxGate 进程**，同时覆盖**无命中长词典常规文本**与**高密度跨事件命中文本**；第 4 组则运行专用的无节流慢消费者与并发取消阶段，预热轮次为 0，以便在流量前测得空闲基线 `open_fds` 与实时 RSS，并在压测报告中明确标注）：
      1. **第 1 组 — 客户端直连 Mock**：基线 TTFT（发请求至收到首条含**非空解码 `delta.content`** 的 SSE 事件）、端到端延迟、吞吐、完成/失败率（`failed / total_attempted`）。
      2. **第 2 组 — 客户端 → FluxGate（`--redact-mode off`）→ Mock**：纯代理附加开销。
      3. **第 3 组 A/B — 客户端 → FluxGate（`--redact-mode fixed` vs `--redact-mode state-aware`）→ Mock**：在常规与命中两种负载下对比 TTFT（最近秩 P50/P95/P99）与端到端延迟。

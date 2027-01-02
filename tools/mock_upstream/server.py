@@ -52,6 +52,7 @@ MAX_INCOMING_HEADER_BYTES = 2 * 1024 * 1024
 MAX_INCOMING_BODY_BYTES = 16 * 1024 * 1024
 MAX_RECORDED_REQUESTS = 64
 MAX_ABORT_TIMESTAMPS = 65536
+MAX_INACTIVE_GATES = 128
 MAX_CUSTOM_SSE_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_BENCH_STREAM_BYTES = 32 * 1024 * 1024
 MAX_BENCH_CACHE_ENTRIES = 64
@@ -1407,6 +1408,13 @@ class MockUpstreamServer:
             }
         return gate.to_dict(gate_id)
 
+    @staticmethod
+    def _prune_inactive_gates(gates: dict[str, LockstepGate]) -> None:
+        inactive_ids = [gid for gid, g in gates.items() if not g.active]
+        overflow = len(inactive_ids) - MAX_INACTIVE_GATES
+        for gid in inactive_ids[: max(0, overflow)]:
+            gates.pop(gid, None)
+
     def _acquire_exclusive_custom_gate(
             self, gate_id: str, channel: ResponseChannel
     ) -> LockstepGate:
@@ -1415,6 +1423,8 @@ class MockUpstreamServer:
             raise LockstepConflictError(
                 f"custom gate {gate_id!r} is already owned by an active stream"
             )
+        self._custom_gates.pop(gate_id, None)
+        self._prune_inactive_gates(self._custom_gates)
         self._next_custom_generation += 1
         gate = LockstepGate(
             generation=self._next_custom_generation,
@@ -2829,6 +2839,9 @@ class MockUpstreamServer:
             "x-mock-max-chunk", "max_chunk", 7, minimum=min_chunk, maximum=65536
         )
         delay_ms = params.get_float("x-mock-delay-ms", "delay_ms", 0.0, minimum=0.0)
+        sndbuf = params.get_optional_int(
+            "x-mock-sndbuf", "sndbuf", None, minimum=4096, maximum=16777216
+        )
         write_high = params.get_optional_int(
             "x-mock-write-high-water", "write_high_water", None, minimum=1024, maximum=1048576
         )
@@ -2876,6 +2889,12 @@ class MockUpstreamServer:
                 raise ValueError("custom_sse total frame bytes exceed 32 MiB cap")
 
         should_abort = (not finish_http) or (abort_after_frames is not None)
+        if close_delimited and (should_abort or abort_mid_chunk or bool(abort_raw_bytes)):
+            raise ValueError(
+                "close_delimited cannot be combined with abort_after_frames, "
+                "finish_http=false, abort_mid_chunk, or abort_raw_hex because "
+                "TCP EOF signals normal HTTP completion on close-delimited responses"
+            )
         frames_to_send = (
             parsed_frames[:abort_after_frames]
             if abort_after_frames is not None
@@ -2897,6 +2916,13 @@ class MockUpstreamServer:
             gate = self._acquire_exclusive_custom_gate(gate_id, channel)
 
         transport = channel.writer.transport
+        if transport is not None and sndbuf is not None:
+            sock = transport.get_extra_info("socket")
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sndbuf)
+                except OSError:
+                    pass
         if transport is not None and write_high is not None and write_low is not None:
             transport.set_write_buffer_limits(high=write_high, low=write_low)
 
@@ -3104,10 +3130,12 @@ class MockUpstreamServer:
                 gate.active = False
                 gate.owner_task = None
                 gate.owner_channel = None
+                gate.events.clear()
                 if not gate.completed and not gate.timed_out:
                     gate.abandoned = True
                 if not gate.completed:
                     tracker.mark_aborted()
+                self._prune_inactive_gates(self._custom_gates)
 
     async def _scenario_bench_stream(
             self,
@@ -3149,6 +3177,9 @@ class MockUpstreamServer:
         )
         stall_ms = params.get_float("x-mock-stall-ms", "stall_ms", 0.0, minimum=0.0)
         include_role = params.get_bool("x-mock-include-role", "include_role", True)
+        sndbuf = params.get_optional_int(
+            "x-mock-sndbuf", "sndbuf", None, minimum=4096, maximum=16777216
+        )
         write_high = params.get_optional_int(
             "x-mock-write-high-water", "write_high_water", None, minimum=1024, maximum=1048576
         )
@@ -3239,6 +3270,13 @@ class MockUpstreamServer:
                 self._bench_cache_bytes += total_entry_bytes
 
         transport = channel.writer.transport
+        if transport is not None and sndbuf is not None:
+            sock = transport.get_extra_info("socket")
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sndbuf)
+                except OSError:
+                    pass
         if transport is not None and write_high is not None and write_low is not None:
             transport.set_write_buffer_limits(high=write_high, low=write_low)
 

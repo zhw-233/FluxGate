@@ -316,7 +316,13 @@ async def read_http_head(reader: asyncio.StreamReader) -> tuple[int, dict[str, s
     headers: dict[str, str] = {}
     for line in lines:
         name, val = line.split(":", 1)
-        headers[name.lower()] = val.strip(" \t")
+        lname = name.lower()
+        stripped = val.strip(" \t")
+        if lname in ("content-length", "transfer-encoding") and lname in headers:
+            raise ValueError(f"duplicate {lname} header")
+        headers[lname] = stripped
+    if "content-length" in headers and "transfer-encoding" in headers:
+        raise ValueError("conflicting Content-Length and Transfer-Encoding headers")
     return int(match[1]), headers
 
 
@@ -327,6 +333,8 @@ async def read_http_chunk(reader: asyncio.StreamReader) -> bytes | None:
     if not re.fullmatch(rb"[0-9a-fA-F]+\r\n", line):
         raise ValueError(f"invalid chunk size: {line!r}")
     size = int(line, 16)
+    if size == 0 and line != b"0\r\n":
+        raise ValueError(f"noncanonical final chunk: {line!r}")
     try:
         data = await reader.readexactly(size)
         if await reader.readexactly(2) != b"\r\n":
@@ -496,6 +504,9 @@ async def run_one_sse_request(
 
             if sse_buf:
                 return StreamSample(ok=False, error="unterminated trailing SSE bytes")
+            trailing = await reader.read(1)
+            if trailing:
+                return StreamSample(ok=False, error="trailing bytes after final chunk")
             t_end = time.perf_counter()
             full_text = "".join(pieces)
             if stream_state != "DoneSeen":
@@ -662,10 +673,11 @@ class FluxGateInstance:
 
     @property
     def pid(self) -> int:
-        assert self.process is not None
+        if self.process is None:
+            raise RuntimeError("FluxGateInstance has no running process")
         return self.process.pid
 
-    async def start(self) -> None:
+    async def start(self, *, ready_timeout_s: float = 5.0) -> None:
         with socket.socket() as reserve:
             reserve.bind((HOST, 0))
             self.port = reserve.getsockname()[1]
@@ -677,23 +689,29 @@ class FluxGateInstance:
             self._upstream_addr,
             *self._extra_flags,
         ]
-        self._stdout = self._stack.enter_context(tempfile.TemporaryFile())
-        self._stderr = self._stack.enter_context(tempfile.TemporaryFile())
-        self.process = subprocess.Popen(cmd, stdout=self._stdout, stderr=self._stderr)
+        try:
+            self._stdout = self._stack.enter_context(tempfile.TemporaryFile())
+            self._stderr = self._stack.enter_context(tempfile.TemporaryFile())
+            self.process = subprocess.Popen(cmd, stdout=self._stdout, stderr=self._stderr)
 
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise RuntimeError(
-                    f"FluxGate exited early (code={self.process.returncode})\n{self._logs()}"
-                )
-            try:
-                res = await http_get_json(self.port, "/healthz", timeout=0.5)
-                if res.get("status") == "ok":
-                    return
-            except Exception:
-                await asyncio.sleep(0.02)
-        raise RuntimeError(f"FluxGate did not become ready on {HOST}:{self.port}\n{self._logs()}")
+            deadline = time.monotonic() + ready_timeout_s
+            while time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    raise RuntimeError(
+                        f"FluxGate exited early (code={self.process.returncode})\n{self._logs()}"
+                    )
+                try:
+                    res = await http_get_json(self.port, "/healthz", timeout=0.5)
+                    if res.get("status") == "ok":
+                        return
+                except Exception:
+                    await asyncio.sleep(0.02)
+            raise RuntimeError(
+                f"FluxGate did not become ready on {HOST}:{self.port}\n{self._logs()}"
+            )
+        except BaseException:
+            self.stop(check=False)
+            raise
 
     def _logs(self) -> str:
         if self._stdout is None or self._stderr is None:
@@ -705,7 +723,7 @@ class FluxGateInstance:
             f"stderr:\n{self._stderr.read().decode(errors='replace')}"
         )
 
-    def stop(self) -> None:
+    def stop(self, *, check: bool = True) -> None:
         try:
             if self.process is not None:
                 if self.process.poll() is None:
@@ -715,7 +733,7 @@ class FluxGateInstance:
                     except subprocess.TimeoutExpired:
                         self.process.kill()
                         self.process.wait(timeout=2.0)
-                if self.process.returncode != 0:
+                if check and self.process.returncode != 0:
                     raise RuntimeError(
                         f"FluxGate exited with code {self.process.returncode}\n{self._logs()}"
                     )
@@ -813,8 +831,10 @@ async def run_workload_batch(
 
     for s in samples:
         if s.ok:
+            if s.ttft_ms is None or s.e2e_ms is None:
+                errors.append("missing latency timing on ok sample")
+                continue
             completed += 1
-            assert s.ttft_ms is not None and s.e2e_ms is not None
             ttfts.append(s.ttft_ms)
             e2es.append(s.e2e_ms)
             total_events += s.events
@@ -1377,49 +1397,91 @@ async def run_all_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
         await mock.stop()
 
 
+class BenchmarkValidationError(RuntimeError):
+    """Raised when benchmark schema or correctness invariants fail (immune to PYTHONOPTIMIZE)."""
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise BenchmarkValidationError(message)
+
+
 def validate_result_schema_and_correctness(report: dict[str, Any]) -> None:
     """Validate complete schema & 100% correctness without latency thresholds."""
-    assert report["schema_version"] == "fluxgate-bench-v1"
+    _require(report.get("schema_version") == "fluxgate-bench-v1", "invalid schema_version")
     for key in ("environment", "controls", "groups"):
-        assert key in report, f"missing top-level key {key}"
+        _require(key in report, f"missing top-level key {key}")
+    ctrl = report["controls"]
     groups = report["groups"]
+    expected_proxy_total = 2 * (int(ctrl["warmup_requests"]) + int(ctrl["measured_requests"]))
     for gkey in ("group1_direct", "group2_passthrough", "group3a_fixed", "group3b_state_aware"):
-        assert gkey in groups, f"missing {gkey}"
+        _require(gkey in groups, f"missing {gkey}")
         for wl in ("clean", "pattern_rich"):
             wl_res = groups[gkey][wl]
-            assert wl_res["failed"] == 0, f"{gkey}.{wl} had failures: {wl_res['sample_errors']}"
-            assert wl_res["completed"] == wl_res["attempted"]
-            assert wl_res["ttft_ms"]["count"] == wl_res["completed"]
-            assert wl_res["e2e_ms"]["count"] == wl_res["completed"]
+            _require(wl_res["failed"] == 0, f"{gkey}.{wl} had failures: {wl_res['sample_errors']}")
+            _require(
+                wl_res["completed"] == wl_res["attempted"],
+                f"{gkey}.{wl} completed != attempted ({wl_res['completed']} != {wl_res['attempted']})",
+            )
+            _require(
+                wl_res["ttft_ms"]["count"] == wl_res["completed"],
+                f"{gkey}.{wl} ttft count mismatch",
+            )
+            _require(
+                wl_res["e2e_ms"]["count"] == wl_res["completed"],
+                f"{gkey}.{wl} e2e count mismatch",
+            )
+        if gkey != "group1_direct":
+            pstats = groups[gkey].get("proxy_stats")
+            _require(isinstance(pstats, dict), f"{gkey} missing proxy_stats")
+            pcr = pstats.get("close_reasons", {})
+            _require(
+                pcr.get("normal_completion") == expected_proxy_total,
+                f"{gkey} normal_completion mismatch: got {pcr.get('normal_completion')}, want {expected_proxy_total}",
+            )
+            unexpected_p = {
+                k: v for k, v in pcr.items() if k != "normal_completion" and v != 0
+            }
+            _require(
+                not unexpected_p,
+                f"{gkey} unexpected nonzero close_reasons: {unexpected_p}",
+            )
 
+    _require("group4_backpressure_cancel" in groups, "missing group4_backpressure_cancel")
     g4 = groups["group4_backpressure_cancel"]
-    assert g4["slow_consumers"]["failed"] == 0, f"group4 slow failed: {g4['slow_consumers']}"
-    assert g4["cancellations"]["failed"] == 0, f"group4 cancel failed: {g4['cancellations']}"
-    assert not g4["cancellations"].get("infra_errors"), (
-        f"group4 infra errors: {g4['cancellations'].get('infra_errors')}"
+    _require(g4["slow_consumers"]["failed"] == 0, f"group4 slow failed: {g4['slow_consumers']}")
+    _require(g4["cancellations"]["failed"] == 0, f"group4 cancel failed: {g4['cancellations']}")
+    _require(
+        not g4["cancellations"].get("infra_errors"),
+        f"group4 infra errors: {g4['cancellations'].get('infra_errors')}",
     )
-    assert g4["cancellations"]["teardown_latency_ms"]["count"] == g4["cancellations"]["attempted"]
+    _require(
+        g4["cancellations"]["teardown_latency_ms"]["count"] == g4["cancellations"]["attempted"],
+        "group4 teardown sample count != attempted",
+    )
     res = g4["resources"]
-    assert res["open_fds_returned_to_baseline"] is True, f"FDs did not return to baseline: {res}"
-    assert res["final_in_flight"] == 0
-    assert res["peak_in_flight"] >= 1
-    assert res["rss_sample_count"] >= 1
-    assert res["peak_sampled_rss_kib"] is not None
+    _require(res["open_fds_returned_to_baseline"] is True, f"FDs did not return to baseline: {res}")
+    _require(res["final_in_flight"] == 0, f"group4 final_in_flight != 0: {res}")
+    _require(res["peak_in_flight"] >= 1, f"group4 peak_in_flight < 1: {res}")
+    _require(res["rss_sample_count"] >= 1, f"group4 rss_sample_count < 1: {res}")
+    _require(res["peak_sampled_rss_kib"] is not None, f"group4 peak_sampled_rss_kib is None: {res}")
 
     # Reconcile Group 4 close reasons with attempted slow consumers & active cancellations!
     cr = res["close_reasons"]
-    assert cr.get("normal_completion") == g4["slow_consumers"]["completed"], (
-        f"group4 normal_completion mismatch: {cr}"
+    _require(
+        cr.get("normal_completion") == g4["slow_consumers"]["completed"],
+        f"group4 normal_completion mismatch: {cr}",
     )
-    assert cr.get("client_disconnected") == g4["cancellations"]["attempted"], (
-        f"group4 client_disconnected mismatch: {cr}"
+    _require(
+        cr.get("client_disconnected") == g4["cancellations"]["attempted"],
+        f"group4 client_disconnected mismatch: {cr}",
     )
     unexpected = {
         k: v
         for k, v in cr.items()
         if k not in {"normal_completion", "client_disconnected"} and v != 0
     }
-    assert not unexpected, f"unexpected nonzero group4 close_reasons: {unexpected}"
+    _require(not unexpected, f"unexpected nonzero group4 close_reasons: {unexpected}")
 
 
 def _fmt_ms(val: float | None) -> str:
@@ -1504,6 +1566,13 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
         f"`max_sse_event_bytes={ceilings['max_sse_event_bytes']}`, "
         f"`max_request_body_bytes={ceilings['max_request_body_bytes']}`, "
         f"`max_in_flight={ceilings['max_in_flight']}`",
+        *(
+            [
+                f"- **Group 4 infrastructure diagnostics**: `{g4['cancellations']['infra_errors']}`"
+            ]
+            if g4["cancellations"].get("infra_errors")
+            else []
+        ),
         "",
     ]
     return "\n".join(lines)
@@ -1532,23 +1601,48 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("provide --fluxgate-bin PATH or set FLUXGATE_BIN")
 
     if args.quick:
-        args.concurrency = args.concurrency or 4
-        args.requests = args.requests or 8
-        args.warmup = args.warmup or 2
-        args.event_count = args.event_count or 16
-        args.pattern_every = args.pattern_every or 6
+        args.concurrency = 4 if args.concurrency is None else args.concurrency
+        args.requests = 8 if args.requests is None else args.requests
+        args.warmup = 2 if args.warmup is None else args.warmup
+        args.event_count = 16 if args.event_count is None else args.event_count
+        args.pattern_every = 6 if args.pattern_every is None else args.pattern_every
         args.interval_ms = 0.5 if args.interval_ms is None else args.interval_ms
-        args.group4_slow_streams = args.group4_slow_streams or 4
-        args.group4_cancel_streams = args.group4_cancel_streams or 8
+        args.group4_slow_streams = (
+            4 if args.group4_slow_streams is None else args.group4_slow_streams
+        )
+        args.group4_cancel_streams = (
+            8 if args.group4_cancel_streams is None else args.group4_cancel_streams
+        )
     else:
-        args.concurrency = args.concurrency or 16
-        args.requests = args.requests or 120
-        args.warmup = args.warmup or 16
-        args.event_count = args.event_count or 64
-        args.pattern_every = args.pattern_every or 8
+        args.concurrency = 16 if args.concurrency is None else args.concurrency
+        args.requests = 120 if args.requests is None else args.requests
+        args.warmup = 16 if args.warmup is None else args.warmup
+        args.event_count = 64 if args.event_count is None else args.event_count
+        args.pattern_every = 8 if args.pattern_every is None else args.pattern_every
         args.interval_ms = 2.0 if args.interval_ms is None else args.interval_ms
-        args.group4_slow_streams = args.group4_slow_streams or 16
-        args.group4_cancel_streams = args.group4_cancel_streams or 48
+        args.group4_slow_streams = (
+            16 if args.group4_slow_streams is None else args.group4_slow_streams
+        )
+        args.group4_cancel_streams = (
+            48 if args.group4_cancel_streams is None else args.group4_cancel_streams
+        )
+
+    for flag_name, value in (
+        ("--concurrency", args.concurrency),
+        ("--requests", args.requests),
+        ("--warmup", args.warmup),
+        ("--event-count", args.event_count),
+        ("--chunk-chars", args.chunk_chars),
+        ("--pattern-every", args.pattern_every),
+        ("--group4-slow-streams", args.group4_slow_streams),
+        ("--group4-cancel-streams", args.group4_cancel_streams),
+    ):
+        if value < 1:
+            parser.error(f"{flag_name} must be >= 1 (got {value})")
+    if not math.isfinite(args.interval_ms) or args.interval_ms < 0.0:
+        parser.error(f"--interval-ms must be finite and >= 0 (got {args.interval_ms})")
+    if not math.isfinite(args.rss_sample_ms) or args.rss_sample_ms <= 0.0:
+        parser.error(f"--rss-sample-ms must be finite and > 0 (got {args.rss_sample_ms})")
 
     return args
 
@@ -1557,7 +1651,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     report = asyncio.run(run_all_benchmarks(args))
 
-    # Always emit JSON/Markdown reports BEFORE asserting zero failures so any
+    # Always emit JSON/Markdown reports BEFORE validating zero failures so any
     # non-zero failure run still persists its complete diagnostic record.
     if args.output_json:
         out_json = Path(args.output_json)
@@ -1572,7 +1666,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(md)
     try:
         validate_result_schema_and_correctness(report)
-    except AssertionError as exc:
+    except BenchmarkValidationError as exc:
         print(f"BENCHMARK VALIDATION FAILED: {exc}", file=sys.stderr)
         return 1
     return 0

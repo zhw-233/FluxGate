@@ -183,6 +183,14 @@ if(BUILD_TESTING)
   set_tests_properties(e2e_redaction_diff PROPERTIES TIMEOUT 180)
 
   add_test(
+    NAME bench_unit
+    COMMAND
+      Python3::Interpreter -B -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench"
+      -p "test_*.py"
+  )
+  set_tests_properties(bench_unit PROPERTIES TIMEOUT 60)
+
+  add_test(
     NAME bench_smoke
     COMMAND
       Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench/run_bench.py"

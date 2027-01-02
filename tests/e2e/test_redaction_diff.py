@@ -802,6 +802,72 @@ def generate_fuzz_case(
 # ---------------------------------------------------------------------------
 
 
+def strict_json_loads(payload: str) -> Any:
+    """Parse JSON while rejecting duplicate object keys at any nesting level."""
+
+    def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON object key: {key!r}")
+            out[key] = value
+        return out
+
+    return json.loads(payload, object_pairs_hook=_no_duplicate_keys)
+
+
+def assert_fail_closed_response(
+    tc: unittest.TestCase,
+    resp: Response,
+    *,
+    expected_text: str,
+    allow_prior_done: bool = False,
+    forbidden_raw: Sequence[bytes] = (b"pass", b"smuggled"),
+    label: str = "",
+) -> None:
+    """Strictly verify a fail-closed truncated response against leaks and unexpected partial tails."""
+    prefix = f"{label}: " if label else ""
+    tc.assertFalse(resp.complete, f"{prefix}must abort without 0 CRLF CRLF")
+    tc.assertEqual(
+        resp.partial_tail,
+        b"",
+        f"{prefix}unexpected incomplete HTTP chunk tail: {resp.partial_tail!r}",
+    )
+    for needle in forbidden_raw:
+        tc.assertNotIn(needle, resp.body, f"{prefix}leaked forbidden raw bytes {needle!r}")
+    if not allow_prior_done:
+        tc.assertNotIn(b"[DONE]", resp.body, f"{prefix}must not emit [DONE]")
+    try:
+        events = parse_sse_wire_stream(resp.body, allow_incomplete_tail=False)
+    except (ValueError, UnicodeDecodeError) as exc:
+        tc.fail(f"{prefix}unexpected incomplete or malformed SSE payload on abort: {exc}")
+    pieces: list[str] = []
+    for ev in events:
+        if ev.data_payload is None or ev.data_payload == "[DONE]":
+            continue
+        try:
+            obj = strict_json_loads(ev.data_payload)
+        except ValueError as exc:
+            tc.fail(f"{prefix}invalid JSON in emitted event: {exc}")
+        tc.assertIsInstance(obj, dict, f"{prefix}emitted payload must be a JSON object")
+        choices = obj.get("choices")
+        if isinstance(choices, list) and len(choices) == 1:
+            ch0 = choices[0]
+            tc.assertIsInstance(ch0, dict, f"{prefix}choice must be object")
+            delta = ch0.get("delta")
+            tc.assertIsInstance(delta, dict, f"{prefix}delta must be object")
+            content = delta.get("content")
+            if content is not None:
+                tc.assertIsInstance(content, str, f"{prefix}delta.content must be string or null")
+                pieces.append(content)
+    decoded_text = "".join(pieces)
+    tc.assertEqual(
+        decoded_text,
+        expected_text,
+        f"{prefix}exact safe decoded text mismatch: got {decoded_text!r}, want {expected_text!r}",
+    )
+
+
 class RedactionHelperTests(unittest.TestCase):
     def test_oracle_canonical_leftmost_longest_cases(self) -> None:
         self.assertEqual(oracle_redact_text("ax", ["ab"], "***"), "ax")
@@ -923,6 +989,33 @@ class RedactionHelperTests(unittest.TestCase):
             ("unit-swapped", bad_swapped),
             ("unit-role-after-finish", bad_role_after_fin),
             ("unit-empty-after-usage", bad_empty_after_usg),
+            (
+                "unit-duplicate-content-key",
+                [
+                    b'data: {"choices":[{"delta":{"content":"pass","content":"hi"}}]}\n\n',
+                    fin,
+                    usg,
+                    DONE_EVENT,
+                ],
+            ),
+            (
+                "unit-bool-delta",
+                [
+                    c0,
+                    b'data: {"choices":[{"delta":false,"finish_reason":"stop"}]}\n\n',
+                    usg,
+                    DONE_EVENT,
+                ],
+            ),
+            (
+                "unit-null-choices-int-usage",
+                [
+                    c0,
+                    fin,
+                    b'data: {"choices":null,"usage":1}\n\n',
+                    DONE_EVENT,
+                ],
+            ),
         ):
             with self.subTest(case=label):
                 with self.assertRaises(AssertionError):
@@ -932,6 +1025,39 @@ class RedactionHelperTests(unittest.TestCase):
                         expected_text="hi",
                         max_sse_event_bytes=65536,
                         mode_label=label,
+                    )
+
+        # Regression for B5: fail-closed verifier rejects extra partial-word delta ("pa") and incomplete SSE tail.
+        ok_chunk = make_chunk_sse(content="ok-").encode("utf-8")
+        pa_chunk = make_chunk_sse(content="pa").encode("utf-8")
+        escaped_tail = b'data: {"choices":[{"delta":{"content":"\\u0070ass"}}]}'
+        assert_fail_closed_response(
+            self,
+            Response(200, headers, ok_chunk, [ok_chunk], False, b""),
+            expected_text="ok-",
+            label="valid-truncated",
+        )
+        for bad_label, bad_resp in (
+            (
+                "extra-pa-delta",
+                Response(200, headers, ok_chunk + pa_chunk, [ok_chunk, pa_chunk], False, b""),
+            ),
+            (
+                "incomplete-escaped-sse-tail",
+                Response(200, headers, ok_chunk + escaped_tail, [ok_chunk, escaped_tail], False, b""),
+            ),
+            (
+                "nonempty-http-partial-tail",
+                Response(200, headers, ok_chunk + pa_chunk, [ok_chunk], False, pa_chunk),
+            ),
+        ):
+            with self.subTest(case=bad_label):
+                with self.assertRaises(AssertionError):
+                    assert_fail_closed_response(
+                        self,
+                        bad_resp,
+                        expected_text="ok-",
+                        label=bad_label,
                     )
 
     def test_fuzz_generator_produces_valid_bounded_sse_json(self) -> None:
@@ -1114,11 +1240,20 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
 
             # No data event may appear after [DONE].
             self.assertNotEqual(stream_state, "DoneSeen", f"{ctx} data event emitted after [DONE]")
-            obj = json.loads(ev.data_payload)
+            try:
+                obj = strict_json_loads(ev.data_payload)
+            except ValueError as exc:
+                self.fail(f"{ctx} invalid/duplicate-key JSON payload: {exc}")
             self.assertIsInstance(obj, dict, f"{ctx} JSON payload must be object")
 
+            has_choices = "choices" in obj
             choices = obj.get("choices")
+            if has_choices:
+                self.assertIsInstance(choices, list, f"{ctx} choices must be a list when present: {obj!r}")
             usage = obj.get("usage")
+            if usage is not None:
+                self.assertIsInstance(usage, dict, f"{ctx} usage must be an object when non-null: {obj!r}")
+
             if isinstance(choices, list) and len(choices) == 1:
                 # ANY single-choice frame (including role-only or empty-content) is ONLY valid in StreamingContent!
                 self.assertEqual(
@@ -1127,8 +1262,16 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                     f"{ctx} choice frame emitted in state {stream_state}: {obj!r}",
                 )
                 ch = choices[0]
-                delta = ch.get("delta") or {}
+                self.assertIsInstance(ch, dict, f"{ctx} choices[0] must be object: {obj!r}")
+                delta = ch.get("delta")
+                self.assertIsInstance(delta, dict, f"{ctx} choices[0].delta must be object: {obj!r}")
+                for dkey, dval in delta.items():
+                    if dval is not None:
+                        self.assertIn(dkey, ("role", "content"), f"{ctx} unsupported delta field {dkey!r}: {obj!r}")
+                        self.assertIsInstance(dval, str, f"{ctx} delta.{dkey} must be string: {obj!r}")
                 finish_reason = ch.get("finish_reason")
+                if finish_reason is not None:
+                    self.assertIsInstance(finish_reason, str, f"{ctx} finish_reason must be string: {obj!r}")
                 if delta.get("role") == "assistant":
                     seen_role = True
                 content = delta.get("content")
@@ -1144,7 +1287,7 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                         stream_state = "Finished"
                 elif usage is not None:
                     usage_count += 1
-            elif usage is not None and (choices is None or choices == []):
+            elif usage is not None and (not has_choices or choices == []):
                 self.assertIn(
                     stream_state,
                     ("StreamingContent", "Finished"),
@@ -1461,16 +1604,9 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
             timeout=5.0,
         )
         self.assert_stream_head(resp_aware.status, resp_aware.headers)
-        self.assertFalse(resp_aware.complete, "midstream abort must not emit 0 CRLF CRLF")
-        self.assertNotIn(b"[DONE]", resp_aware.body)
-        self.assertNotIn(b"pass", resp_aware.body)
-        events = parse_sse_wire_stream(resp_aware.body)
-        text = "".join(
-            json.loads(ev.data_payload)["choices"][0]["delta"].get("content", "")
-            for ev in events
-            if ev.data_payload and ev.data_payload != "[DONE]"
+        assert_fail_closed_response(
+            self, resp_aware, expected_text="ok-", label="state-aware-midstream-abort"
         )
-        self.assertEqual(text, "ok-")
         stats_aware = await poll_until(
             lambda: self.proxy_stats(aware_port),
             lambda s: s["in_flight"] == 0 and s["close_reasons"]["upstream_error"] == base_aware["close_reasons"]["upstream_error"] + 1,
@@ -1480,7 +1616,7 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
             1,
         )
 
-        # fixed: safe prefix > L-1 emits "ok-", "pass" stays in holdback, then mid-chunk abort.
+        # fixed: safe prefix > L-1 emits "ok-0123", "456pass" stays in holdback, then mid-chunk abort.
         fixed_port, _, _, _ = await self.start_proxy_instance(
             "--redact-mode", "fixed", "--redact-word", "password"
         )
@@ -1501,18 +1637,9 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
             timeout=5.0,
         )
         self.assert_stream_head(resp_fixed.status, resp_fixed.headers)
-        self.assertFalse(resp_fixed.complete)
-        self.assertNotIn(b"[DONE]", resp_fixed.body)
-        self.assertNotIn(b"pass", resp_fixed.body)
-        fixed_events = parse_sse_wire_stream(resp_fixed.body, allow_incomplete_tail=True)
-        fixed_text = "".join(
-            json.loads(ev.data_payload)["choices"][0]["delta"].get("content", "")
-            for ev in fixed_events
-            if ev.data_payload and ev.data_payload != "[DONE]"
+        assert_fail_closed_response(
+            self, resp_fixed, expected_text="ok-0123", label="fixed-midstream-abort"
         )
-        # Fixed holdback holds 7 bytes ("456pass") of the 14-byte stream, releasing exact prefix "ok-0123".
-        self.assertEqual(fixed_text, "ok-0123")
-        self.assertNotIn("pass", fixed_text)
 
     async def test_fail_closed_adversarial_json_envelope_and_incomplete_sse(self) -> None:
         port, _, _, _ = await self.start_proxy_instance(
@@ -1641,20 +1768,13 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                     timeout=5.0,
                 )
                 self.assert_stream_head(resp.status, resp.headers)
-                self.assertFalse(resp.complete, f"{name}: must abort without 0 CRLF CRLF")
-                # Check both raw bytes AND concatenated decoded deltas over the ENTIRE resp.body (including partial_tail)!
-                self.assertNotIn(b"pass", resp.body, f"{name}: leaked held bytes 'pass'")
-                self.assertNotIn(b"smuggled", resp.body, f"{name}: leaked smuggled post-terminal bytes")
-                decoded_events = parse_sse_wire_stream(resp.body, allow_incomplete_tail=True)
-                decoded_text = "".join(
-                    json.loads(ev.data_payload)["choices"][0]["delta"].get("content", "")
-                    for ev in decoded_events
-                    if ev.data_payload and ev.data_payload != "[DONE]"
+                assert_fail_closed_response(
+                    self,
+                    resp,
+                    expected_text="ok-",
+                    allow_prior_done=allow_prior_done,
+                    label=name,
                 )
-                self.assertNotIn("pass", decoded_text, f"{name}: leaked held 'pass' across deltas")
-                self.assertNotIn("smuggled", decoded_text, f"{name}: leaked 'smuggled' across deltas")
-                if not allow_prior_done:
-                    self.assertNotIn(b"[DONE]", resp.body, f"{name}: must not emit [DONE]")
 
                 after = await poll_until(
                     lambda: self.proxy_stats(port),
@@ -1766,6 +1886,168 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                     lambda: self.proxy_stats(port),
                     lambda s: s["in_flight"] == 0
                     and s["close_reasons"]["normal_completion"] == before_d["close_reasons"]["normal_completion"] + 1,
+                )
+
+    async def test_unsatisfiable_flush_overflow_never_leaks_held_plaintext(self) -> None:
+        """Regression for B1: preflight held tail before releasing any plaintext during terminal flush."""
+        compact_held = 'data: {"choices":[{"delta":{"content":"pas😀"}}]}\n\n'
+        compact_finish = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        compact_usage = 'data: {"choices":[],"usage":{"total_tokens":1}}\n\n'
+        triggers: list[tuple[str, list[str]]] = [
+            ("done", [compact_held, "data: [DONE]\n\n"]),
+            ("usage", [compact_held, compact_usage, "data: [DONE]\n\n"]),
+            ("finish", [compact_held, compact_finish, "data: [DONE]\n\n"]),
+            ("clean_eof", [compact_held]),
+        ]
+        for mode in ("fixed", "state-aware"):
+            port, _, _, _ = await self.start_proxy_instance(
+                "--redact-mode",
+                mode,
+                "--redact-word",
+                "pas😀word",
+                "--max-sse-event-bytes",
+                "80",
+            )
+            for trigger_name, frames in triggers:
+                with self.subTest(mode=mode, trigger=trigger_name):
+                    before = await self.proxy_stats(port)
+                    resp = await exchange(
+                        port,
+                        request(port, chat_body("custom_sse", frames=frames)),
+                        timeout=5.0,
+                    )
+                    self.assert_stream_head(resp.status, resp.headers)
+                    assert_fail_closed_response(
+                        self,
+                        resp,
+                        expected_text="",
+                        forbidden_raw=(b"pas", "😀".encode("utf-8"), b"[DONE]"),
+                        label=f"b1-{mode}-{trigger_name}",
+                    )
+                    await poll_until(
+                        lambda: self.proxy_stats(port),
+                        lambda s: s["in_flight"] == 0
+                        and s["close_reasons"]["event_overflow"]
+                        == before["close_reasons"]["event_overflow"] + 1,
+                    )
+
+    async def test_satisfiable_role_and_metadata_split_succeeds(self) -> None:
+        """Regression for B2: split first-frame-only role/metadata before content when stripped frame fits."""
+        for mode in ("fixed", "state-aware"):
+            with self.subTest(mode=mode, variant="role_split_cap_66"):
+                port, _, _, _ = await self.start_proxy_instance(
+                    "--redact-mode",
+                    mode,
+                    "--redact-word",
+                    "a",
+                    "--redact-replacement",
+                    "😀",
+                    "--max-sse-event-bytes",
+                    "66",
+                )
+                resp = await exchange(
+                    port,
+                    request(
+                        port,
+                        chat_body(
+                            "custom_sse",
+                            frames=[
+                                'data: {"choices":[{"delta":{"role":"assistant","content":"a"}}]}\n\n',
+                                "data: [DONE]\n\n",
+                            ],
+                        ),
+                    ),
+                    timeout=5.0,
+                )
+                self.assert_stream_head(resp.status, resp.headers)
+                self.assertTrue(resp.complete)
+                assert resp.chunks is not None
+                for ch in resp.chunks:
+                    self.assertLessEqual(len(ch), 66)
+                evs = parse_sse_wire_stream(resp.body)
+                self.assertEqual(len(evs), 3)
+                d0 = strict_json_loads(evs[0].data_payload)["choices"][0]["delta"]
+                d1 = strict_json_loads(evs[1].data_payload)["choices"][0]["delta"]
+                self.assertEqual(d0, {"role": "assistant", "content": ""})
+                self.assertEqual(d1, {"content": "😀"})
+                self.assertEqual(evs[2].data_payload, "[DONE]")
+
+            with self.subTest(mode=mode, variant="metadata_split_cap_53"):
+                port_m, _, _, _ = await self.start_proxy_instance(
+                    "--redact-mode",
+                    mode,
+                    "--redact-word",
+                    "a",
+                    "--redact-replacement",
+                    "😀",
+                    "--max-sse-event-bytes",
+                    "53",
+                )
+                resp_m = await exchange(
+                    port_m,
+                    request(
+                        port_m,
+                        chat_body(
+                            "custom_sse",
+                            frames=[
+                                'id: a\ndata: {"choices":[{"delta":{"content":"a"}}]}\n\n',
+                                "data: [DONE]\n\n",
+                            ],
+                        ),
+                    ),
+                    timeout=5.0,
+                )
+                self.assert_stream_head(resp_m.status, resp_m.headers)
+                self.assertTrue(resp_m.complete)
+                assert resp_m.chunks is not None
+                for ch in resp_m.chunks:
+                    self.assertLessEqual(len(ch), 53)
+                evs_m = parse_sse_wire_stream(resp_m.body)
+                self.assertEqual(len(evs_m), 3)
+                self.assertEqual(evs_m[0].event_id, "a")
+                self.assertEqual(strict_json_loads(evs_m[0].data_payload)["choices"][0]["delta"], {"content": ""})
+                self.assertEqual(strict_json_loads(evs_m[1].data_payload)["choices"][0]["delta"], {"content": "😀"})
+                self.assertEqual(evs_m[2].data_payload, "[DONE]")
+
+            with self.subTest(mode=mode, variant="unsatisfiable_metadata_fails_closed_cap_51"):
+                port_u, _, _, _ = await self.start_proxy_instance(
+                    "--redact-mode",
+                    mode,
+                    "--redact-word",
+                    "a",
+                    "--redact-replacement",
+                    "\x01",
+                    "--max-sse-event-bytes",
+                    "51",
+                )
+                before_u = await self.proxy_stats(port_u)
+                resp_u = await exchange(
+                    port_u,
+                    request(
+                        port_u,
+                        chat_body(
+                            "custom_sse",
+                            frames=[
+                                'id:\ndata: {"choices":[{"delta":{"content":"a"}}]}\n\n',
+                                "data: [DONE]\n\n",
+                            ],
+                        ),
+                    ),
+                    timeout=5.0,
+                )
+                self.assert_stream_head(resp_u.status, resp_u.headers)
+                assert_fail_closed_response(
+                    self,
+                    resp_u,
+                    expected_text="",
+                    forbidden_raw=(b"id:", b"\\u0001", b"[DONE]"),
+                    label=f"b2-unsatisfiable-{mode}",
+                )
+                await poll_until(
+                    lambda: self.proxy_stats(port_u),
+                    lambda s: s["in_flight"] == 0
+                    and s["close_reasons"]["event_overflow"]
+                    == before_u["close_reasons"]["event_overflow"] + 1,
                 )
 
     async def test_unsatisfiable_max_sse_event_bytes_fails_closed_with_event_overflow(self) -> None:
@@ -2054,10 +2336,10 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_redaction_backpressure_stall_and_resume_with_oracle(self) -> None:
-        """Regression for B5: prove natural upstream backpressure plateau and exact resume under redaction."""
+        """Regression for B5 & B4: prove portable upstream backpressure plateau and exact resume under redaction."""
         patterns = ["SECRET_BP_TOKEN_ALPHA_01", "SECRET_BP_TOKEN_BETA_99"]
         replacement = "[REDACTED]"
-        event_count = 2048
+        event_count = 4096
         chunk_chars = 1024
         body = chat_body(
             "bench_stream",
@@ -2067,12 +2349,13 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
             chunk_chars=chunk_chars,
             pattern_every=16,
             patterns=patterns,
+            sndbuf=16384,
             write_high_water=16384,
             write_low_water=4096,
         )
 
         # Capture ground-truth unredacted text directly from Mock to feed our independent oracle.
-        direct_resp = await exchange(self.mock.port, request(self.mock.port, body), timeout=15.0)
+        direct_resp = await exchange(self.mock.port, request(self.mock.port, body), timeout=20.0)
         self.assertTrue(direct_resp.complete)
         direct_events = parse_sse_wire_stream(direct_resp.body)
         direct_text = "".join(

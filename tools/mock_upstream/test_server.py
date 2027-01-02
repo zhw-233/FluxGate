@@ -2510,6 +2510,7 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             {"model": "m" * 512, "mock": {"scenario": "bench_stream", "event_count": 4}},
             {"model": "mock-bench-stream", "mock": {"seed": 10**400, "event_count": 100000, "chunk_chars": 1}},
             {"model": "\x01" * 256, "mock": {"scenario": "bench_stream", "event_count": 24000, "chunk_chars": 1}},
+            {"model": "mock-bench-stream", "mock": {"sndbuf": 100}},
         ):
             raw_b = await raw_request(
                 self.host,
@@ -2520,6 +2521,23 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 body=json.dumps(bad_bench).encode("utf-8"),
             )
             self.assertEqual(split_http_response(raw_b)[0], 400)
+
+        # Regression for B3: close_delimited cannot simulate abnormal HTTP truncation (must reject 400 pre-commit).
+        for bad_close_abort in (
+            {"frames": ["data: pass\n\n", "data: word\n\n"], "close_delimited": True, "abort_after_frames": 1},
+            {"frames": ["data: pass\n\n"], "close_delimited": True, "finish_http": False},
+            {"frames": ["data: pass\n\n"], "close_delimited": True, "abort_mid_chunk": True},
+            {"frames": ["data: pass\n\n"], "close_delimited": True, "abort_raw_hex": "deadbeef"},
+        ):
+            raw_ca = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"model": "mock-custom-sse", "mock": bad_close_abort}).encode("utf-8"),
+            )
+            self.assertEqual(split_http_response(raw_ca)[0], 400)
 
     async def test_custom_gate_reset_and_reacquire_increments_generation(self) -> None:
         gate_id = "custom-reset-reuse"
@@ -2604,6 +2622,82 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await c2.read_one_http_chunk(), b"")
         finally:
             await c2.close()
+
+    async def test_custom_gate_clears_events_and_bounds_inactive_history(self) -> None:
+        from tools.mock_upstream.server import MAX_INACTIVE_GATES
+
+        total_gates = MAX_INACTIVE_GATES + 12
+        for idx in range(total_gates):
+            gid = f"bounded-gate-{idx}"
+            body = json.dumps(
+                {
+                    "model": "mock-custom-sse",
+                    "mock": {
+                        "gate_id": gid,
+                        "barrier": True,
+                        "step_timeout_ms": 2000,
+                        "frames": ["data: f0\n\n", "data: [DONE]\n\n"],
+                    },
+                }
+            ).encode("utf-8")
+            r, w = await asyncio.open_connection(self.host, self.port)
+            client = _IncrementalChunkClient(r, w)
+            try:
+                w.write(
+                    (
+                        f"POST /v1/chat/completions HTTP/1.1\r\n"
+                        f"Host: {self.host}:{self.port}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    + body
+                )
+                await w.drain()
+                await client.read_until(b"\r\n\r\n")
+                self.assertEqual(await client.read_one_http_chunk(), b"data: f0\n\n")
+                st = json.loads(
+                    split_http_response(
+                        await raw_request(self.host, self.port, "GET", f"/_control/custom/status?id={gid}")
+                    )[3]
+                )
+                gen = st["generation"]
+                self.assertEqual(
+                    split_http_response(
+                        await raw_request(
+                            self.host,
+                            self.port,
+                            "POST",
+                            "/_control/custom/ack",
+                            headers={"Content-Type": "application/json"},
+                            body=json.dumps({"id": gid, "generation": gen, "seq": 0}).encode("utf-8"),
+                        )
+                    )[0],
+                    200,
+                )
+                self.assertEqual(await client.read_one_http_chunk(), b"data: [DONE]\n\n")
+                self.assertEqual(
+                    split_http_response(
+                        await raw_request(
+                            self.host,
+                            self.port,
+                            "POST",
+                            "/_control/custom/ack",
+                            headers={"Content-Type": "application/json"},
+                            body=json.dumps({"id": gid, "generation": gen, "seq": 1}).encode("utf-8"),
+                        )
+                    )[0],
+                    200,
+                )
+                self.assertEqual(await client.read_one_http_chunk(), b"")
+            finally:
+                await client.close()
+
+        await self._wait_stats(lambda s: s["active_connections"] == 0)
+        self.assertLessEqual(len(self.server._custom_gates), MAX_INACTIVE_GATES)
+        for gate in self.server._custom_gates.values():
+            self.assertFalse(gate.active)
+            self.assertEqual(gate.events, {})
 
 
 if __name__ == "__main__":

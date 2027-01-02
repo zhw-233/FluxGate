@@ -36,7 +36,7 @@ python3 -B -m unittest discover -v -s tools/mock_upstream -p "test_*.py"
   - `GET /_control/aborts[?stream_id=...]`: inspect per-`stream_id` monotonic abort timestamps (also surfaced in `/_control/stats` under `abort_timestamps`).
   - `POST /_control/next_scenario`: enqueue a non-empty JSON parameter/scenario override object for the next `/v1/chat/completions` request.
   - `GET /_control/requests`: inspect recently received `/v1/chat/completions` requests (method, headers, body).
-  - `GET /_control/stats`: inspect data-plane-only (`/v1/chat/completions`) live diagnostics (`generation`, `active_connections`, `total_connections`, `entered_streams`, `completed_streams`, `aborted_streams`, `burst_events_written`, `interim_responses_sent`, `last_abort_monotonic`, `abort_timestamps`, and `scenarios`). Excludes `/_control/*` and `/healthz` connections.
+  - `GET /_control/stats`: inspect data-plane-only (`/v1/chat/completions`) live diagnostics (`generation`, `active_connections`, `total_connections`, `entered_streams`, `completed_streams`, `aborted_streams`, `burst_events_written`, `custom_events_written`, `bench_events_written`, `interim_responses_sent`, `last_abort_monotonic`, `abort_timestamps`, and `scenarios`). Excludes `/_control/*` and `/healthz` connections.
   - `POST /_control/reset`: reset stats counters (incrementing `generation`), clear recorded requests and queued overrides, and abort/retire all active lockstep gates and data-plane streams.
 
 ## Supported Scenarios
