@@ -3,14 +3,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace fluxgate {
 
 inline constexpr std::size_t http_read_size = 8192;
 inline constexpr std::uint64_t kTokenScale = 60'000'000'000ULL;
+
+enum class RedactMode { Off, Fixed, StateAware };
 
 struct Config {
   std::string listen_host = "127.0.0.1";
@@ -34,6 +38,11 @@ struct Config {
   std::size_t rpm_limit = 0;
   std::size_t rpm_burst = 0;
   std::size_t max_tracked_api_keys = 4096;
+
+  RedactMode redact_mode = RedactMode::Off;
+  std::string redact_replacement = "***";
+  bool redact_replacement_set = false;
+  std::shared_ptr<const std::vector<std::string>> redact_patterns;
 
   // Validates both CLI and programmatic configurations before scaling to uint64_t.
   [[nodiscard]] std::uint64_t checked_rpm_capacity() const;

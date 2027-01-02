@@ -3,10 +3,15 @@
 #include <algorithm>
 #include <boost/asio/ip/address.hpp>
 #include <charconv>
+#include <cstdio>
 #include <iterator>
 #include <limits>
 #include <ostream>
+#include <set>
 #include <stdexcept>
+#include <utility>
+
+#include "redaction_utf8.hpp"
 
 namespace fluxgate {
 namespace {
@@ -102,6 +107,106 @@ bool parse_endpoint(std::string_view value, std::string& host, std::uint16_t& po
   return valid_host(host);
 }
 
+struct Dictionary {
+  std::set<std::string, std::less<>> seen;
+  std::vector<std::string> words;
+  std::size_t dictionary_bytes = 0;
+  std::size_t file_bytes = 0;
+  bool supplied = false;
+
+  void add(std::string_view word) {
+    if (word.empty() || !redaction::valid_literal(word, redaction::max_pattern_bytes)) {
+      throw std::invalid_argument("invalid UTF-8 redaction pattern or length");
+    }
+    if (seen.contains(word)) {
+      return;
+    }
+    if (words.size() == redaction::max_patterns ||
+        word.size() > redaction::max_dictionary_bytes - dictionary_bytes) {
+      throw std::invalid_argument("redaction dictionary exceeds count or byte limit");
+    }
+    dictionary_bytes += word.size();
+    words.emplace_back(word);
+    seen.insert(words.back());
+  }
+
+  void load(std::string_view path) {
+    if (path.empty() || path.find('\0') != path.npos) {
+      throw std::invalid_argument("invalid --redact-words-file path");
+    }
+    // Distinguish a read error (including a directory on macOS) from clean EOF.
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+        std::fopen(std::string(path).c_str(), "rb"), &std::fclose);
+    if (!file) {
+      throw std::invalid_argument("cannot open --redact-words-file");
+    }
+    std::string line;
+    const auto start = file_bytes;
+    bool cr = false;
+    for (int c = std::fgetc(file.get()); c != EOF; c = std::fgetc(file.get())) {
+      const auto byte = static_cast<char>(c);
+      if (++file_bytes > 4 * 1024 * 1024) {
+        throw std::invalid_argument("redaction files exceed 4 MiB");
+      }
+      if ((cr && byte != '\n') || byte == '\0') {
+        throw std::invalid_argument("invalid CR or NUL in --redact-words-file");
+      }
+      cr = byte == '\r';
+      if (cr) {
+        continue;
+      }
+      if (byte == '\n') {
+        if (!line.empty()) {
+          add(line);
+        }
+        line.clear();
+      } else {
+        if (line.size() == redaction::max_pattern_bytes) {
+          throw std::invalid_argument("redaction pattern exceeds 1024 bytes");
+        }
+        line += byte;
+        if (file_bytes - start == redaction::bom.size() && line == redaction::bom) {
+          line.clear();
+        }
+      }
+    }
+    if (cr || std::ferror(file.get())) {
+      throw std::invalid_argument("invalid or unreadable --redact-words-file");
+    }
+    if (!line.empty()) {
+      add(line);
+    }
+  }
+};
+
+void parse_redaction(Config& config, Dictionary& dictionary, std::string_view flag,
+                     std::string_view value) {
+  if (flag == "--redact-mode") {
+    if (value == "off") {
+      config.redact_mode = RedactMode::Off;
+    } else if (value == "fixed") {
+      config.redact_mode = RedactMode::Fixed;
+    } else if (value == "state-aware") {
+      config.redact_mode = RedactMode::StateAware;
+    } else {
+      throw std::invalid_argument("invalid --redact-mode");
+    }
+  } else if (flag == "--redact-replacement") {
+    if (!redaction::valid_literal(value, redaction::max_replacement_bytes)) {
+      throw std::invalid_argument("invalid --redact-replacement");
+    }
+    config.redact_replacement = value;
+    config.redact_replacement_set = true;
+  } else {
+    dictionary.supplied = true;
+    if (flag == "--redact-word") {
+      dictionary.add(value);
+    } else {
+      dictionary.load(value);
+    }
+  }
+}
+
 }  // namespace
 
 std::uint64_t Config::checked_rpm_capacity() const {
@@ -119,6 +224,7 @@ std::uint64_t Config::checked_rpm_capacity() const {
 CliOptions parse_cli(std::span<const std::string_view> args) {
   CliOptions options;
   auto& config = options.config;
+  Dictionary dictionary;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const auto flag = args[i];
     if (flag == "--help" || flag == "-h") {
@@ -130,6 +236,17 @@ CliOptions parse_cli(std::span<const std::string_view> args) {
       continue;
     }
 
+    const auto equals = flag.find('=');
+    const auto name = flag.substr(0, equals);
+    if (name == "--redact-mode" || name == "--redact-word" || name == "--redact-words-file" ||
+        name == "--redact-replacement") {
+      if (equals == flag.npos && ++i == args.size()) {
+        throw std::invalid_argument("missing value for " + std::string(name));
+      }
+      parse_redaction(config, dictionary, name,
+                      equals == flag.npos ? args[i] : flag.substr(equals + 1));
+      continue;
+    }
     const auto* limit = std::ranges::find(limits, flag, &Limit::flag);
     if (limit == std::end(limits) && flag != "--listen" && flag != "--upstream") {
       throw std::invalid_argument("unknown option: " + std::string(flag));
@@ -157,6 +274,19 @@ CliOptions parse_cli(std::span<const std::string_view> args) {
     }
   }
   (void)config.checked_rpm_capacity();
+  if (options.action == CliAction::Run) {
+    if (config.redact_mode == RedactMode::Off) {
+      if (dictionary.supplied || config.redact_replacement_set) {
+        throw std::invalid_argument("redaction options require an enabled --redact-mode");
+      }
+    } else {
+      if (dictionary.words.empty()) {
+        throw std::invalid_argument("empty redaction dictionary");
+      }
+      config.redact_patterns =
+          std::make_shared<const std::vector<std::string>>(std::move(dictionary.words));
+    }
+  }
   return options;
 }
 
@@ -170,6 +300,10 @@ void print_usage(std::ostream& out) {
   for (const auto& limit : limits) {
     out << "  " << limit.flag << " <N> (default " << defaults.*limit.member << ")\n";
   }
+  out << "  --redact-mode <off|fixed|state-aware> (default off)\n"
+      << "  --redact-word <pattern> (repeatable)\n"
+      << "  --redact-words-file <path> (repeatable)\n"
+      << "  --redact-replacement <text> (default " << defaults.redact_replacement << ")\n";
   out << "  --help, -h\n  --version, -v\n";
 }
 

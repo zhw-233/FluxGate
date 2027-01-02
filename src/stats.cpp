@@ -78,19 +78,12 @@ void GatewayStats::record_admission(AdmissionStatus status) noexcept {
 }
 
 nlohmann::json GatewayStats::to_json(const AdmissionController& admission) const {
-  constexpr std::array names = {"normal_completion",
-                                "request_rejected",
-                                "rate_limited",
-                                "request_read_timeout",
-                                "upstream_timeout",
-                                "stream_idle_timeout",
-                                "downstream_write_timeout",
-                                "client_disconnected",
-                                "upstream_error",
-                                "event_overflow",
-                                "downstream_error",
-                                "server_stopped",
-                                "internal_error"};
+  constexpr std::array names = {
+      "normal_completion",        "request_rejected",    "rate_limited",
+      "request_read_timeout",     "upstream_timeout",    "stream_idle_timeout",
+      "downstream_write_timeout", "client_disconnected", "upstream_error",
+      "event_overflow",           "downstream_error",    "server_stopped",
+      "redaction_error",          "internal_error"};
   static_assert(names.size() == std::tuple_size_v<decltype(close_reasons_)>);
   nlohmann::json reasons = nlohmann::json::object();
   for (std::size_t i = 0; i < names.size(); ++i) {

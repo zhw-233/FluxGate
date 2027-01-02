@@ -127,7 +127,7 @@ TEST(GatewayStatsTest, ExactSchemaIncludesEveryCloseReasonAndExcludesSuccessfulA
   stats.connection_opened();
   const auto initial = stats.to_json(*controller);
   EXPECT_EQ(initial.at("active_connections"), 1);
-  EXPECT_EQ(initial.at("close_reasons").size(), 13U);
+  EXPECT_EQ(initial.at("close_reasons").size(), 14U);
   for (const auto& count : initial.at("close_reasons")) {
     EXPECT_EQ(count, 0);
   }
@@ -145,7 +145,7 @@ TEST(GatewayStatsTest, ExactSchemaIncludesEveryCloseReasonAndExcludesSuccessfulA
   for (auto reason :
        {NormalCompletion, RequestRejected, RateLimited, RequestReadTimeout, UpstreamTimeout,
         StreamIdleTimeout, DownstreamWriteTimeout, ClientDisconnected, UpstreamError, EventOverflow,
-        DownstreamError, ServerStopped, InternalError}) {
+        DownstreamError, ServerStopped, InternalError, RedactionError}) {
     ++times;
     for (int i = 0; i < times; ++i) {
       stats.connection_opened();
@@ -173,7 +173,8 @@ TEST(GatewayStatsTest, ExactSchemaIncludesEveryCloseReasonAndExcludesSuccessfulA
                                      {"event_overflow", 10},
                                      {"downstream_error", 11},
                                      {"server_stopped", 12},
-                                     {"internal_error", 13}}}};
+                                     {"internal_error", 13},
+                                     {"redaction_error", 14}}}};
   EXPECT_EQ(stats.to_json(*controller), expected);
 }
 

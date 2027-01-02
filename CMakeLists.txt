@@ -59,6 +59,7 @@ endif()
 
 add_library(
   fluxgate_core STATIC
+  src/ac_redactor.cpp
   src/admission.cpp
   src/config.cpp
   src/header_budget.cpp
@@ -66,6 +67,7 @@ add_library(
   src/server.cpp
   src/session.cpp
   src/sse_framer.cpp
+  src/sse_redactor.cpp
   src/stats.cpp
   src/version.cpp
 )
@@ -101,6 +103,7 @@ if(BUILD_TESTING)
 
   add_executable(
     fluxgate_tests
+    tests/ac_redactor_test.cpp
     tests/admission_test.cpp
     tests/config_test.cpp
     tests/header_budget_test.cpp

@@ -1,7 +1,10 @@
 #include "fluxgate/config.hpp"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <sstream>
 #include <stdexcept>
@@ -113,6 +116,10 @@ TEST(ConfigTest, UsageListsEverySupportedFlag) {
                     "--rpm-limit",
                     "--rpm-burst",
                     "--max-tracked-api-keys",
+                    "--redact-mode",
+                    "--redact-word <",
+                    "--redact-words-file",
+                    "--redact-replacement",
                     "--help",
                     "-h",
                     "--version",
@@ -196,6 +203,134 @@ TEST(ConfigTest, RejectsZeroNonDecimalAndOverflowingLimits) {
       EXPECT_THROW(parse({flag, value}), std::invalid_argument);
     }
   }
+}
+
+TEST(ConfigTest, RedactionModesLiteralValuesAndSharedDictionary) {
+  const auto defaults = parse({}).config;
+  EXPECT_EQ(defaults.redact_mode, RedactMode::Off);
+  EXPECT_FALSE(defaults.redact_patterns);
+  EXPECT_EQ(defaults.redact_replacement, "***");
+  EXPECT_FALSE(defaults.redact_replacement_set);
+
+  const auto fixed =
+      parse({"--redact-word", "--secret", "--redact-word=--secret", "--redact-word=敏感",
+             "--redact-mode=fixed", "--redact-replacement", "--literal"})
+          .config;
+  EXPECT_EQ(fixed.redact_mode, RedactMode::Fixed);
+  ASSERT_TRUE(fixed.redact_patterns);
+  EXPECT_EQ(*fixed.redact_patterns, (std::vector<std::string>{"--secret", "敏感"}));
+  const Config copy = fixed;
+  EXPECT_EQ(copy.redact_patterns, fixed.redact_patterns);
+  EXPECT_TRUE(copy.redact_replacement_set);
+  EXPECT_EQ(copy.redact_replacement, "--literal");
+  const auto aware =
+      parse({"--redact-mode", "state-aware", "--redact-word=x", "--redact-replacement="}).config;
+  EXPECT_EQ(aware.redact_mode, RedactMode::StateAware);
+  EXPECT_TRUE(aware.redact_replacement_set);
+  EXPECT_TRUE(aware.redact_replacement.empty());
+  EXPECT_NO_THROW(parse({"--redact-mode=fixed", "--redact-word=x", "--redact-replacement", ""}));
+  EXPECT_EQ(parse({"--redact-mode=fixed", "--help"}).action, CliAction::Help);
+}
+
+TEST(ConfigTest, RejectsInvalidRedactionFlagsAndByteSequences) {
+  for (auto flag : {"--redact-mode", "--redact-word", "--redact-words-file", "--redact-replacement",
+                    "--redact-mode=unknown", "--redact-mode=fixed", "--redact-mode=state-aware",
+                    "--redact-word=x", "--redact-replacement=***"}) {
+    EXPECT_THROW(parse({flag}), std::invalid_argument) << flag;
+  }
+  EXPECT_THROW(parse({"--redact-mode", "off", "--redact-replacement", "***"}),
+               std::invalid_argument);
+  EXPECT_THROW(parse({"--redact-mode=fixed", "--redact-word="}), std::invalid_argument);
+  for (auto bad :
+       {std::string_view("a\0b", 3), std::string_view("\xc0\x80"), std::string_view("\xe0\xa0"),
+        std::string_view("\xed\xa0\x80"), std::string_view("\xf4\x90\x80\x80")}) {
+    EXPECT_THROW(parse({"--redact-mode=fixed", "--redact-word", bad}), std::invalid_argument);
+    EXPECT_THROW(parse({"--redact-mode=fixed", "--redact-word=x", "--redact-replacement", bad}),
+                 std::invalid_argument);
+  }
+  EXPECT_NO_THROW(parse({"--redact-mode=fixed", "--redact-word", std::string(1024, 'a'),
+                         "--redact-replacement", std::string(256, 'x')}));
+  EXPECT_THROW(parse({"--redact-mode=fixed", "--redact-word", std::string(1025, 'a')}),
+               std::invalid_argument);
+  EXPECT_THROW(parse({"--redact-mode=fixed", "--redact-word=x", "--redact-replacement",
+                      std::string(257, 'x')}),
+               std::invalid_argument);
+}
+
+class DictionaryTest : public testing::Test {
+ protected:
+  const std::string path = testing::TempDir() + "fluxgate-dict-" + std::to_string(::getpid());
+  void TearDown() override {
+    std::filesystem::remove(path);
+  }
+  void write(std::string_view bytes) {
+    std::ofstream file(path, std::ios::binary);
+    ASSERT_TRUE(file << bytes);
+    file.close();
+    ASSERT_TRUE(file);
+  }
+  Config load() const {
+    return parse({"--redact-mode=fixed", "--redact-words-file", path}).config;
+  }
+};
+
+TEST_F(DictionaryTest, PreservesLiteralLinesStripsOnlyInitialBomAndDeduplicatesAcrossFiles) {
+  write("\xef\xbb\xbf#literal\r\n\n\r\n \t\n\xef\xbb\xbfword\n😀");
+  const auto config = parse({"--redact-mode=fixed", "--redact-words-file", path,
+                             "--redact-words-file=" + path, "--redact-word=😀"})
+                          .config;
+  ASSERT_TRUE(config.redact_patterns);
+  EXPECT_EQ(*config.redact_patterns,
+            (std::vector<std::string>{"#literal", " \t", "\xef\xbb\xbfword", "😀"}));
+}
+
+TEST_F(DictionaryTest, RejectsUnreadableEmptyMalformedOrOversizedFiles) {
+  EXPECT_THROW(load(), std::invalid_argument);
+  EXPECT_THROW(parse({"--redact-mode=fixed", "--redact-word=ok", "--redact-words-file", "."}),
+               std::invalid_argument);
+  for (const auto& bytes :
+       std::vector<std::string>{"", "\xef\xbb\xbf\r\n", "x\ry", "x\r", "x\n\xff",
+                                std::string("a\0b", 3), std::string(1025, 'a')}) {
+    write(bytes);
+    EXPECT_THROW(load(), std::invalid_argument);
+  }
+  write("");
+  EXPECT_THROW(parse({"--redact-mode=off", "--redact-words-file", path}), std::invalid_argument);
+}
+
+TEST_F(DictionaryTest, EnforcesCumulativeRawBytesEvenForDuplicates) {
+  std::string block(1023, 'a');
+  block += '\n';
+  std::string bytes;
+  for (int i = 0; i < 2048; ++i) {
+    bytes += block;
+  }
+  write(bytes);
+  const auto twice = [&] {
+    return parse({"--redact-mode=fixed", "--redact-words-file", path, "--redact-words-file", path});
+  };
+  EXPECT_EQ(twice().config.redact_patterns->size(), 1U);
+  write(bytes + "\n");
+  EXPECT_THROW(twice(), std::invalid_argument);
+}
+
+TEST_F(DictionaryTest, EnforcesDeduplicatedCountAndByteCapsAtBoundary) {
+  std::string bytes;
+  for (int i = 0; i < 4096; ++i) {
+    bytes += std::to_string(i) + "\n";
+  }
+  write(bytes + "0\n");
+  EXPECT_EQ(load().redact_patterns->size(), 4096U);
+  write(bytes + "4096");
+  EXPECT_THROW(load(), std::invalid_argument);
+  bytes.clear();
+  for (int i = 0; i < 256; ++i) {
+    bytes += std::to_string(i + 1000) + std::string(1020, 'x') + "\n";
+  }
+  write(bytes + bytes);
+  EXPECT_EQ(load().redact_patterns->size(), 256U);
+  write(bytes + "x");
+  EXPECT_THROW(load(), std::invalid_argument);
 }
 
 }  // namespace

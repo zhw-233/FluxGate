@@ -24,6 +24,7 @@ enum class CloseReason {
   EventOverflow,
   DownstreamError,
   ServerStopped,
+  RedactionError,
   InternalError
 };
 
