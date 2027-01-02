@@ -23,6 +23,7 @@
 #include "fluxgate/header_budget.hpp"
 #include "fluxgate/sse_framer.hpp"
 #include "fluxgate/sse_redactor.hpp"
+#include "redaction_utf8.hpp"
 
 namespace fluxgate {
 namespace asio = boost::asio;
@@ -304,8 +305,13 @@ Session::Session(tcp::socket downstream, const Config& config,
       on_close_(std::move(on_close)),
       timer_(downstream_.get_executor()),
       upstream_buf_(config_.max_upstream_header_bytes + http_read_size) {
-  if (config_.redact_mode != RedactMode::Off && !automaton_) {
-    throw std::invalid_argument("redaction requires a compiled automaton");
+  if (config_.redact_mode != RedactMode::Off) {
+    if (!automaton_) {
+      throw std::invalid_argument("redaction requires a compiled automaton");
+    }
+    if (!redaction::valid_literal(config_.redact_replacement, redaction::max_replacement_bytes)) {
+      throw std::invalid_argument("invalid redaction replacement");
+    }
   }
   error_code ignored;
   downstream_.set_option(tcp::no_delay(true), ignored);
@@ -781,6 +787,7 @@ asio::awaitable<void> Session::stream(ResponseParser& parser) {
   state_ = State::Streaming;
 
   SseFramer framer(config_.max_sse_event_bytes);
+  Utf8BomFilter bom;
   std::optional<SseJsonRedactor> redactor;
   if (config_.redact_mode != RedactMode::Off) {
     redactor.emplace(automaton_, config_.redact_mode, config_.redact_replacement,
@@ -797,6 +804,14 @@ asio::awaitable<void> Session::stream(ResponseParser& parser) {
           co_return;
         }
         remaining = decoded;
+        if (redactor) {
+          const auto prefix = bom.consume(remaining, parser.is_done());
+          // A partial BOM contains no line breaks, so it cannot dispatch an event.
+          if (!prefix.empty() && framer.feed(prefix).status == SseFramer::Status::Overflow) {
+            close_once(CloseReason::EventOverflow);
+            co_return;
+          }
+        }
       } catch (const system_error&) {
         close_once(CloseReason::UpstreamError);
         co_return;

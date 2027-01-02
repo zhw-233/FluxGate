@@ -217,9 +217,103 @@ void expect_error(SseJsonRedactor& redactor, std::string_view event,
   EXPECT_TRUE(frame.empty());
 }
 
-TEST(SseJsonRedactorTest, FieldsBomMultilineAndHeldMetadata) {
+TEST(SseJsonRedactorTest, RejectsInvalidRawFieldsBeforeForwardingOrFlushing) {
+  for (auto mode : {fixed, aware}) {
+    for (const std::string field : {"id:", "event: ", "retry:", ":", "unknown:"}) {
+      for (char byte : {'\xff', '\0'}) {
+        const auto line = field + byte + "\n";
+        for (const auto& event : {line + "\n", line + std::string(done)}) {
+          SCOPED_TRACE(event);
+          SseJsonRedactor r(compile({"password"}), mode, "***", 512);
+          ASSERT_TRUE(frames(r, content("pass")).empty());
+          expect_error(r, event);
+        }
+      }
+    }
+  }
+}
+
+TEST(SseJsonRedactorTest, RejectsHiddenLinesAfterBlankLine) {
+  for (const auto& event : {"\ndata: {bad}\n\n", "data: [DONE]\n\n\ndata: {bad}\n\n"}) {
+    SseJsonRedactor r(compile({"password"}), aware, "***", 512);
+    ASSERT_TRUE(frames(r, content("pass")).empty());
+    expect_error(r, event);
+  }
+}
+
+TEST(SseJsonRedactorTest, StripsOneStreamStartBomBeforeFramingByteByByte) {
+  const std::string bom = "\xef\xbb\xbf";
+  const auto check = [](std::string_view body, Status expected, std::string_view output = {}) {
+    SCOPED_TRACE(body);
+    Utf8BomFilter filter;
+    SseFramer framer(512);
+    SseJsonRedactor r(compile({"password"}), aware, "***", 512);
+    std::string frame, received;
+    for (const char byte : body) {
+      std::string_view input(&byte, 1);
+      const auto prefix = filter.consume(input, false);
+      for (const auto part : {prefix, input}) {
+        if (part.empty()) {
+          continue;
+        }
+        const auto result = framer.feed(part);
+        ASSERT_EQ(result.consumed_bytes, part.size());
+        if (result.status == SseFramer::Status::Event) {
+          r.feed_event(result.event);
+          while (r.next_frame(frame) == Status::Frame) {
+            received += frame;
+          }
+        } else {
+          ASSERT_EQ(result.status, SseFramer::Status::NeedMore);
+        }
+      }
+    }
+    std::string_view empty;
+    const auto tail = filter.consume(empty, true);
+    if (!tail.empty()) {
+      ASSERT_EQ(framer.feed(tail).status, SseFramer::Status::NeedMore);
+    }
+    r.finish_stream(framer.finish().status);
+    EXPECT_EQ(r.next_frame(frame), expected);
+    EXPECT_TRUE(frame.empty());
+    EXPECT_EQ(received, output);
+  };
+  check(bom + ":hello\n\n", Status::Done, ":hello\n\n");
+  check(bom + "\n" + content("password"), Status::Done, content("***"));
+  check(bom + "\ndata: {bad}\n\n", Status::RedactionError);
+  check("\n" + bom + content("password"), Status::Done);
+  check("\r\n" + bom + content("password"), Status::Done);
+  check(bom, Status::Done);
+  check("\xef", Status::RedactionError);
+  check("\xef\xbb", Status::RedactionError);
+  check(bom + bom + content("password"), Status::Done);
+  // A downstream decoder could strip the first outbound BOM and turn an
+  // ignored field into an unredacted data event. Preserve only the metadata.
+  const std::string mixed = bom + "data: {bad}\nid: x\nevent: ping\nretry: 5\n\n";
+  for (const auto& prefix : {std::string("\n"), bom}) {
+    check(prefix + mixed, Status::Done, "id: x\nevent: ping\nretry: 5\n\n");
+  }
+}
+
+TEST(Utf8BomFilterTest, ReplaysMismatchedPrefixesOnceAndRetainsTheRestOfTheSlice) {
+  for (const std::string body : {"abc", "\xef\x80\x80: x\n\n", "\xef\xbb\xbe: x\n\n"}) {
+    for (std::size_t split = 0; split <= body.size(); ++split) {
+      Utf8BomFilter filter;
+      const std::string_view bytes(body);
+      auto first = bytes.substr(0, split);
+      auto last = bytes.substr(split);
+      std::string result(filter.consume(first, false));
+      result += first;
+      result += filter.consume(last, true);
+      result += last;
+      EXPECT_EQ(result, body);
+    }
+  }
+}
+
+TEST(SseJsonRedactorTest, FieldsMultilineAndHeldMetadata) {
   SseJsonRedactor r(compile({"password"}), aware, "***", 512);
-  EXPECT_EQ(frames(r, "\xef\xbb\xbf:hello\n\n"), std::vector<std::string>{":hello\n\n"});
+  EXPECT_EQ(frames(r, ":hello\n\n"), std::vector<std::string>{":hello\n\n"});
   const std::string meta = "event: change\nid: 9\nretry: 1\n";
   const auto held = frames(r, meta + content("pass"));
   ASSERT_EQ(held.size(), 1U);

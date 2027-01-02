@@ -10,6 +10,7 @@
 
 #include "fluxgate/ac_redactor.hpp"
 #include "fluxgate/session.hpp"
+#include "redaction_utf8.hpp"
 
 namespace fluxgate {
 namespace asio = boost::asio;
@@ -25,6 +26,9 @@ std::shared_ptr<const AcAutomaton> compile_automaton(Config& config) {
   }
   if (!patterns || patterns->empty()) {
     throw std::invalid_argument("redaction requires a nonempty dictionary");
+  }
+  if (!redaction::valid_literal(config.redact_replacement, redaction::max_replacement_bytes)) {
+    throw std::invalid_argument("invalid redaction replacement");
   }
   return std::make_shared<const AcAutomaton>(*patterns);
 }

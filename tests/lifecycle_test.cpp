@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "fluxgate/ac_redactor.hpp"
 #include "fluxgate/admission.hpp"
 #include "fluxgate/server.hpp"
 #include "fluxgate/session.hpp"
@@ -84,7 +85,26 @@ TEST(ServerTest, OffSkipsDictionaryCompilation) {
   Config config;
   config.listen_port = 0;
   config.redact_patterns = std::make_shared<const std::vector<std::string>>(1, "");
+  config.redact_replacement = "\xff";
   EXPECT_NO_THROW(Server(io, config));
+}
+
+std::vector<std::string> invalid_replacements() {
+  return {std::string(257, 'x'), "\xff", std::string("a\0b", 3)};
+}
+
+TEST(ServerTest, RejectsInvalidReplacementAtStartup) {
+  asio::io_context io{1};
+  Config config;
+  config.listen_port = 0;
+  config.redact_patterns = std::make_shared<const std::vector<std::string>>(1, "password");
+  for (auto mode : {RedactMode::Fixed, RedactMode::StateAware}) {
+    config.redact_mode = mode;
+    for (const auto& replacement : invalid_replacements()) {
+      config.redact_replacement = replacement;
+      EXPECT_THROW(Server(io, config), std::invalid_argument);
+    }
+  }
 }
 
 std::size_t independent_open_fd_count() {
@@ -371,6 +391,22 @@ TEST_F(SessionTest, RedactionRequiresAutomatonBeforeCountingConnection) {
     const auto before = stats->to_json(*admission);
     EXPECT_THROW(Session(std::move(socket), config, admission, stats), std::invalid_argument);
     EXPECT_EQ(stats->to_json(*admission), before);
+  }
+}
+
+TEST_F(SessionTest, RejectsInvalidReplacementBeforeCountingConnection) {
+  admission = std::make_shared<AdmissionController>(config);
+  const auto ac = std::make_shared<const AcAutomaton>(std::vector<std::string>{"password"});
+  for (auto mode : {RedactMode::Fixed, RedactMode::StateAware}) {
+    config.redact_mode = mode;
+    for (const auto& replacement : invalid_replacements()) {
+      config.redact_replacement = replacement;
+      tcp::socket socket(io);
+      const auto before = stats->to_json(*admission);
+      EXPECT_THROW(Session(std::move(socket), config, admission, stats, {}, {}, ac),
+                   std::invalid_argument);
+      EXPECT_EQ(stats->to_json(*admission), before);
+    }
   }
 }
 

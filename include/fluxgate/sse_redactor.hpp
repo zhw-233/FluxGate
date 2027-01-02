@@ -13,6 +13,17 @@
 
 namespace fluxgate {
 
+class Utf8BomFilter {
+ public:
+  // Remove a possible stream-start BOM from decoded body slices. Feed the
+  // returned prefix (if any) before the remaining input, including at EOF.
+  [[nodiscard]] std::string_view consume(std::string_view& input, bool eof) noexcept;
+
+ private:
+  std::size_t matched_ = 0;
+  bool done_ = false;
+};
+
 class SseJsonRedactor {
  public:
   enum class Status { NeedMore, Frame, EventOverflow, RedactionError, Done };
@@ -49,7 +60,6 @@ class SseJsonRedactor {
 
   StreamRedactor stream_;
   const std::size_t limit_;
-  bool first_ = true;
   bool eof_ = false;
   State state_ = State::StreamingContent;
   Phase phase_ = Phase::Idle;

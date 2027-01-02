@@ -103,6 +103,25 @@ std::size_t escaped_size(std::string_view scalar) {
 
 }  // namespace
 
+std::string_view Utf8BomFilter::consume(std::string_view& input, bool eof) noexcept {
+  if (done_) {
+    return {};
+  }
+  // The matched bytes are known, so only their count needs to survive a read.
+  while (!input.empty() && input.front() == redaction::bom[matched_]) {
+    input.remove_prefix(1);
+    if (++matched_ == redaction::bom.size()) {
+      done_ = true;
+      return {};
+    }
+  }
+  if (!input.empty() || eof) {
+    done_ = true;
+    return redaction::bom.substr(0, matched_);
+  }
+  return {};
+}
+
 SseJsonRedactor::SseJsonRedactor(std::shared_ptr<const AcAutomaton> ac, RedactMode mode,
                                  std::string_view replacement, std::size_t max_sse_event_bytes)
     : stream_(std::move(ac), mode, replacement), limit_(max_sse_event_bytes) {}
@@ -116,10 +135,6 @@ void SseJsonRedactor::feed_event(std::string_view event) {
     return;
   }
   event_ = {};
-  if (first_ && event.starts_with(redaction::bom)) {
-    event.remove_prefix(redaction::bom.size());
-  }
-  first_ = false;
   try {
     if (!prepare(event)) {
       status_ = Status::RedactionError;
@@ -130,6 +145,9 @@ void SseJsonRedactor::feed_event(std::string_view event) {
 }
 
 bool SseJsonRedactor::prepare(std::string_view raw) {
+  if (!redaction::valid_utf8_without_nul(raw)) {
+    return false;
+  }
   std::string payload;
   bool has_data = false;
   bool comment = false;
@@ -143,6 +161,9 @@ bool SseJsonRedactor::prepare(std::string_view raw) {
     const auto line = rest.substr(0, end);
     rest.remove_prefix(end + 1);
     if (line.empty()) {
+      if (rest.find_first_not_of('\n') != rest.npos) {
+        return false;
+      }
       break;
     }
     if (line.starts_with(':')) {
@@ -169,7 +190,14 @@ bool SseJsonRedactor::prepare(std::string_view raw) {
   }
   if (!has_data) {
     if ((comment && !field) || !event_.metadata.empty()) {
-      event_.input = raw;
+      if (raw.starts_with(redaction::bom)) {
+        // An ignored BOM-prefixed field could become "data" if the client
+        // strips a BOM at byte zero of its own stream. Emit only known fields.
+        event_.input = std::move(event_.metadata);
+        event_.input += '\n';
+      } else {
+        event_.input = raw;
+      }
       phase_ = Phase::Verbatim;
     }
     return true;
@@ -181,7 +209,7 @@ bool SseJsonRedactor::prepare(std::string_view raw) {
     prepare_terminal(State::DoneSeen);
     return true;
   }
-  if (state_ == State::UsageSeen || payload.find('\0') != payload.npos) {
+  if (state_ == State::UsageSeen) {
     return false;
   }
   UniqueKeys checker;
@@ -320,6 +348,7 @@ bool SseJsonRedactor::pull_piece() {
   if (piece_offset_ < piece_.size()) {
     return true;
   }
+  piece_.clear();
   piece_offset_ = 0;
   while (phase_ == Phase::Feed || phase_ == Phase::Flush) {
     auto input = std::string_view(event_.input).substr(event_.offset);

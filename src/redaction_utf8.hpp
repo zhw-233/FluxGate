@@ -36,8 +36,8 @@ inline std::size_t scalar_width(std::string_view input) {
   return width;
 }
 
-inline bool valid_literal(std::string_view text, std::size_t limit) {
-  if (text.size() > limit || text.find('\0') != text.npos) {
+inline bool valid_utf8_without_nul(std::string_view text) {
+  if (text.find('\0') != text.npos) {
     return false;
   }
   while (!text.empty()) {
@@ -48,6 +48,10 @@ inline bool valid_literal(std::string_view text, std::size_t limit) {
     text.remove_prefix(width);
   }
   return true;
+}
+
+inline bool valid_literal(std::string_view text, std::size_t limit) {
+  return text.size() <= limit && valid_utf8_without_nul(text);
 }
 
 }  // namespace fluxgate::redaction
