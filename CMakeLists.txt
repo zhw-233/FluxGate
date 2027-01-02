@@ -181,4 +181,13 @@ if(BUILD_TESTING)
       --fluxgate-bin "$<TARGET_FILE:fluxgate>"
   )
   set_tests_properties(e2e_redaction_diff PROPERTIES TIMEOUT 180)
+
+  add_test(
+    NAME bench_smoke
+    COMMAND
+      Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench/run_bench.py"
+      --quick
+      --fluxgate-bin "$<TARGET_FILE:fluxgate>"
+  )
+  set_tests_properties(bench_smoke PROPERTIES TIMEOUT 120)
 endif()
