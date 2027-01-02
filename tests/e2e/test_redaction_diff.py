@@ -179,11 +179,10 @@ def parse_sse_wire_stream(body: bytes, *, allow_incomplete_tail: bool = False) -
     """Split a full decoded SSE body into parsed WHATWG events."""
     if not body:
         return []
-    first = True
     work = body
+    # Strip at most one UTF-8 BOM strictly at byte 0 of the stream (never after leading blank lines).
     if work.startswith(b"\xef\xbb\xbf"):
         work = work[3:]
-        first = False
     normalized = work.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     parts = normalized.split(b"\n\n")
     tail = parts.pop()
@@ -191,12 +190,12 @@ def parse_sse_wire_stream(body: bytes, *, allow_incomplete_tail: bool = False) -
     if tail.strip(b"\n") and not allow_incomplete_tail:
         raise ValueError(f"unterminated trailing SSE bytes: {tail!r}")
     events: list[ParsedSseEvent] = []
-    for idx, part in enumerate(parts):
+    for part in parts:
         stripped = part.lstrip(b"\n")
         if not stripped:
             continue
         frame_bytes = stripped + b"\n\n"
-        events.append(parse_single_sse_frame(frame_bytes, strip_bom=(first and idx == 0)))
+        events.append(parse_single_sse_frame(frame_bytes, strip_bom=False))
     return events
 
 
@@ -845,6 +844,10 @@ class RedactionHelperTests(unittest.TestCase):
         trailing_blank = parse_sse_wire_stream(b"data: [DONE]\n\n\n")
         self.assertEqual(len(trailing_blank), 1)
         self.assertEqual(trailing_blank[0].data_payload, "[DONE]")
+        # A non-byte-0 BOM after a leading newline MUST NOT be stripped into a `data:` field.
+        non_byte0_bom = parse_sse_wire_stream(b"\n\xef\xbb\xbfdata: hidden\n\n")
+        self.assertEqual(len(non_byte0_bom), 1)
+        self.assertIsNone(non_byte0_bom[0].data_payload)
 
     def test_read_response_retains_incomplete_chunk_payload(self) -> None:
         """Regression for B3: partial HTTP chunk payloads before EOF must remain in response.body."""
@@ -905,7 +908,9 @@ class RedactionHelperTests(unittest.TestCase):
             "transfer-encoding": "chunked",
         }
         good_chunks = [c0, fin, usg, DONE_EVENT]
-        bad_chunks = [c0, usg, fin, DONE_EVENT]  # usage BEFORE finish_reason!
+        bad_swapped = [c0, usg, fin, DONE_EVENT]  # usage BEFORE finish_reason!
+        bad_role_after_fin = [c0, fin, make_chunk_sse(role="assistant").encode("utf-8"), usg, DONE_EVENT]
+        bad_empty_after_usg = [c0, fin, usg, make_chunk_sse(content="").encode("utf-8"), DONE_EVENT]
         dummy = RedactionDiffTests()
         dummy.verify_redacted_stream_response(
             Response(200, headers, b"".join(good_chunks), good_chunks, True),
@@ -914,14 +919,20 @@ class RedactionHelperTests(unittest.TestCase):
             max_sse_event_bytes=65536,
             mode_label="unit-good",
         )
-        with self.assertRaises(AssertionError):
-            dummy.verify_redacted_stream_response(
-                Response(200, headers, b"".join(bad_chunks), bad_chunks, True),
-                case=case,
-                expected_text="hi",
-                max_sse_event_bytes=65536,
-                mode_label="unit-swapped",
-            )
+        for label, bad_chunks in (
+            ("unit-swapped", bad_swapped),
+            ("unit-role-after-finish", bad_role_after_fin),
+            ("unit-empty-after-usage", bad_empty_after_usg),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(AssertionError):
+                    dummy.verify_redacted_stream_response(
+                        Response(200, headers, b"".join(bad_chunks), bad_chunks, True),
+                        case=case,
+                        expected_text="hi",
+                        max_sse_event_bytes=65536,
+                        mode_label=label,
+                    )
 
     def test_fuzz_generator_produces_valid_bounded_sse_json(self) -> None:
         profile_specs = [
@@ -1109,6 +1120,12 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
             choices = obj.get("choices")
             usage = obj.get("usage")
             if isinstance(choices, list) and len(choices) == 1:
+                # ANY single-choice frame (including role-only or empty-content) is ONLY valid in StreamingContent!
+                self.assertEqual(
+                    stream_state,
+                    "StreamingContent",
+                    f"{ctx} choice frame emitted in state {stream_state}: {obj!r}",
+                )
                 ch = choices[0]
                 delta = ch.get("delta") or {}
                 finish_reason = ch.get("finish_reason")
@@ -1116,20 +1133,8 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                     seen_role = True
                 content = delta.get("content")
                 if isinstance(content, str) and content != "":
-                    # Content MUST arrive strictly in StreamingContent!
-                    self.assertEqual(
-                        stream_state,
-                        "StreamingContent",
-                        f"{ctx} content emitted in state {stream_state}",
-                    )
                     collected_text.append(content)
                 if finish_reason is not None:
-                    # finish_reason MUST arrive strictly in StreamingContent (never after usage or duplicate finish)!
-                    self.assertEqual(
-                        stream_state,
-                        "StreamingContent",
-                        f"{ctx} finish_reason emitted in state {stream_state}",
-                    )
                     self.assertEqual(delta, {}, f"{ctx} terminal finish_reason frame must have delta={{}}")
                     finish_count += 1
                     if usage is not None:
@@ -1138,11 +1143,6 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         stream_state = "Finished"
                 elif usage is not None:
-                    self.assertEqual(
-                        stream_state,
-                        "StreamingContent",
-                        f"{ctx} usage on non-finish choice frame in state {stream_state}",
-                    )
                     usage_count += 1
             elif usage is not None and (choices is None or choices == []):
                 self.assertIn(
@@ -1634,12 +1634,10 @@ class RedactionDiffTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assert_stream_head(resp.status, resp.headers)
                 self.assertFalse(resp.complete, f"{name}: must abort without 0 CRLF CRLF")
-                # Check both raw bytes (including any partial HTTP chunk tail) AND concatenated decoded deltas!
+                # Check both raw bytes AND concatenated decoded deltas over the ENTIRE resp.body (including partial_tail)!
                 self.assertNotIn(b"pass", resp.body, f"{name}: leaked held bytes 'pass'")
                 self.assertNotIn(b"smuggled", resp.body, f"{name}: leaked smuggled post-terminal bytes")
-                decoded_events = parse_sse_wire_stream(
-                    b"".join(resp.chunks or []), allow_incomplete_tail=True
-                )
+                decoded_events = parse_sse_wire_stream(resp.body, allow_incomplete_tail=True)
                 decoded_text = "".join(
                     json.loads(ev.data_payload)["choices"][0]["delta"].get("content", "")
                     for ev in decoded_events

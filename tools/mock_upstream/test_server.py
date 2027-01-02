@@ -2297,10 +2297,13 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(pat not in piece for piece in rich_1))
 
     async def test_per_stream_abort_timestamps_for_concurrent_cancellations(self) -> None:
-        both_stalled = asyncio.Barrier(2)
+        # Python 3.9+ compatible event rendezvous (avoiding Python 3.11+ asyncio.Barrier).
+        stalled_count = 0
+        both_stalled = asyncio.Event()
         allow_b_close = asyncio.Event()
 
         async def open_and_cancel(stream_id: str, *, first: bool) -> float:
+            nonlocal stalled_count
             r, w = await asyncio.open_connection(self.host, self.port)
             client = _IncrementalChunkClient(r, w)
             try:
@@ -2330,6 +2333,9 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                 await client.read_until(b"\r\n\r\n")
                 await client.read_one_http_chunk()  # role
                 await client.read_one_http_chunk()  # first content event -> now stalled
+                stalled_count += 1
+                if stalled_count == 2:
+                    both_stalled.set()
                 await both_stalled.wait()
                 if not first:
                     await allow_b_close.wait()
@@ -2398,6 +2404,18 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
                         "mode": "clean",
                         "event_count": 1024,
                         "chunk_chars": 4096,
+                    },
+                },
+            ),
+            (
+                "abort_raw_hex_tail_custom_sse",
+                {
+                    "model": "mock-custom-sse",
+                    "mock": {
+                        "stream_id": "b6-abort-raw",
+                        "frames": ["data: ok\n\n"],
+                        "finish_http": False,
+                        "abort_raw_hex": ("78" * (4 * 1024 * 1024)),
                     },
                 },
             ),
@@ -2472,10 +2490,26 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
             200,
         )
 
-        # Oversized bench_stream model or estimated payload -> 400 pre-commit.
+        # Oversized bench_stream model, huge seed, escaped control-char model, or surrogate scenario -> 400.
+        raw_surr_scen = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=b'{"mock":{"scenario":"\\ud800"}}',
+        )
+        self.assertEqual(split_http_response(raw_surr_scen)[0], 400)
+        self.assertEqual(
+            split_http_response(await raw_request(self.host, self.port, "GET", "/_control/stats"))[0],
+            200,
+        )
+
         for bad_bench in (
             {"model": "mock-bench-stream", "mock": {"event_count": 100000, "chunk_chars": 4096}},
             {"model": "m" * 512, "mock": {"scenario": "bench_stream", "event_count": 4}},
+            {"model": "mock-bench-stream", "mock": {"seed": 10**400, "event_count": 100000, "chunk_chars": 1}},
+            {"model": "\x01" * 256, "mock": {"scenario": "bench_stream", "event_count": 100000, "chunk_chars": 1}},
         ):
             raw_b = await raw_request(
                 self.host,

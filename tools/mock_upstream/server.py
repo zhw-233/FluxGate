@@ -383,8 +383,10 @@ class LockstepGate:
             if not ack_task.done():
                 ack_task.cancel()
                 cleanup.append(ack_task)
-            if owns_eof and not active_eof_task.done():
-                active_eof_task.cancel()
+            if owns_eof:
+                if not active_eof_task.done():
+                    active_eof_task.cancel()
+                # Always retrieve any exception from an owned eof_task even if already done.
                 cleanup.append(active_eof_task)
             if cleanup:
                 await asyncio.gather(*cleanup, return_exceptions=True)
@@ -1247,7 +1249,7 @@ class MockUpstreamServer:
         self._last_abort_monotonic: float | None = None
         self._abort_timestamps: dict[str, float] = {}
         self._scenario_counts: dict[str, int] = {}
-        self._bench_cache: dict[tuple[Any, ...], tuple[bytes, ...]] = {}
+        self._bench_cache: dict[tuple[Any, ...], tuple[tuple[bytes, ...], int]] = {}
         self._bench_cache_bytes: int = 0
 
     @property
@@ -1897,13 +1899,15 @@ class MockUpstreamServer:
             tracker: _DataStreamTracker,
     ) -> None:
         scenario, model, inferred_status, params = self._resolve_request_context(req)
+        _validate_utf8_str(scenario, "scenario")
         client_stream_id = params.get_str("x-mock-stream-id", "stream_id")
         if client_stream_id is not None:
             if not client_stream_id or len(client_stream_id) > 256:
                 raise ValueError("stream_id must be a non-empty string of at most 256 chars")
             _validate_utf8_str(client_stream_id, "stream_id")
             tracker.set_client_stream_id(client_stream_id)
-        tracker.record_scenario(scenario)
+        if scenario in KNOWN_SCENARIOS:
+            tracker.record_scenario(scenario)
 
         if scenario in {"basic", "openai"}:
             content_type = params.get_str("x-mock-content-type", "content_type")
@@ -3075,10 +3079,10 @@ class MockUpstreamServer:
             if should_abort:
                 if abort_raw_bytes:
                     channel.write(abort_raw_bytes)
-                    await channel.drain()
+                    await drain_or_eof()
                 elif abort_mid_chunk and not close_delimited:
                     channel.write(b'20\r\ndata: {"truncated"')
-                    await channel.drain()
+                    await drain_or_eof()
                 tracker.mark_aborted()
                 return
 
@@ -3116,7 +3120,13 @@ class MockUpstreamServer:
         mode = params.get_str("x-mock-bench-mode", "mode", "clean") or "clean"
         if mode not in {"clean", "pattern_rich"}:
             raise ValueError(f"bench_stream mode must be 'clean' or 'pattern_rich', got {mode!r}")
-        seed = params.get_int("x-mock-seed", "seed", 20270301)
+        seed = params.get_int(
+            "x-mock-seed",
+            "seed",
+            20270301,
+            minimum=-(1 << 63),
+            maximum=(1 << 63) - 1,
+        )
         event_count = params.get_int(
             "x-mock-event-count", "event_count", 64, minimum=1, maximum=100000
         )
@@ -3162,18 +3172,23 @@ class MockUpstreamServer:
             if len(raw_patterns) > 4096:
                 raise ValueError("bench_stream accepts at most 4096 patterns")
             checked: list[str] = []
+            patterns_total_bytes = 0
             for idx, pat in enumerate(raw_patterns):
                 if not isinstance(pat, str) or not pat:
                     raise ValueError(f"patterns[{idx}] must be a non-empty string")
-                if len(_validate_utf8_str(pat, f"patterns[{idx}]")) > 1024:
+                pat_len = len(_validate_utf8_str(pat, f"patterns[{idx}]"))
+                if pat_len > 1024:
                     raise ValueError(f"patterns[{idx}] exceeds 1024 UTF-8 bytes")
+                patterns_total_bytes += pat_len
+                if patterns_total_bytes > 1024 * 1024:
+                    raise ValueError("bench_stream total pattern bytes exceed 1 MiB cap")
                 checked.append(pat)
             patterns = tuple(checked)
 
-        # Pre-generation byte budget: prevent excessive CPU/RAM allocation from huge
-        # event_count * (chunk_chars + model + JSON framing).
-        max_pat_expansion = max((len(p.encode("utf-8")) for p in patterns), default=1)
-        est_per_event = chunk_chars * 4 + len(model_bytes) + 180 + max_pat_expansion
+        # Pre-generation byte budget: account for exact JSON-escaped model length,
+        # bounded 64-bit seed digits, and worst-case JSON escaping (\u00XX = 6 bytes/char).
+        model_json_bytes = len(json.dumps(model, ensure_ascii=False).encode("utf-8"))
+        est_per_event = chunk_chars * 6 + model_json_bytes + 200
         est_total_bytes = (event_count + 3) * est_per_event
         if est_total_bytes > MAX_BENCH_STREAM_BYTES:
             raise ValueError(
@@ -3191,8 +3206,10 @@ class MockUpstreamServer:
             patterns,
             model,
         )
-        encoded_frames = self._bench_cache.get(cache_key)
-        if encoded_frames is None:
+        cached = self._bench_cache.get(cache_key)
+        if cached is not None:
+            encoded_frames = cached[0]
+        else:
             encoded_frames = build_bench_stream_chunks(
                 mode=mode,
                 seed=seed,
@@ -3203,17 +3220,23 @@ class MockUpstreamServer:
                 patterns=patterns,
                 model=model,
             )
-            entry_bytes = sum(len(chunk) for chunk in encoded_frames)
-            if entry_bytes <= MAX_BENCH_CACHE_BYTES:
+            key_bytes = (
+                sum(len(p.encode("utf-8")) for p in patterns)
+                + len(model_bytes)
+                + len(mode)
+                + 128
+            )
+            total_entry_bytes = key_bytes + sum(len(chunk) for chunk in encoded_frames)
+            if total_entry_bytes <= MAX_BENCH_CACHE_BYTES:
                 while self._bench_cache and (
                     len(self._bench_cache) >= MAX_BENCH_CACHE_ENTRIES
-                    or self._bench_cache_bytes + entry_bytes > MAX_BENCH_CACHE_BYTES
+                    or self._bench_cache_bytes + total_entry_bytes > MAX_BENCH_CACHE_BYTES
                 ):
                     oldest_key = next(iter(self._bench_cache))
-                    evicted = self._bench_cache.pop(oldest_key)
-                    self._bench_cache_bytes -= sum(len(chunk) for chunk in evicted)
-                self._bench_cache[cache_key] = encoded_frames
-                self._bench_cache_bytes += entry_bytes
+                    _, evicted_bytes = self._bench_cache.pop(oldest_key)
+                    self._bench_cache_bytes -= evicted_bytes
+                self._bench_cache[cache_key] = (encoded_frames, total_entry_bytes)
+                self._bench_cache_bytes += total_entry_bytes
 
         transport = channel.writer.transport
         if transport is not None and write_high is not None and write_low is not None:

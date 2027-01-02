@@ -451,8 +451,7 @@ async def run_one_sse_request(
             pieces: list[str] = []
             sse_buf = bytearray()
             events = 0
-            saw_finish = False
-            saw_done = False
+            stream_state = "StreamingContent"  # StreamingContent -> Finished -> DoneSeen
 
             while True:
                 chunk = await read_http_chunk(reader)
@@ -469,23 +468,40 @@ async def run_one_sse_request(
                     del sse_buf[: idx + 2]
                     events += 1
                     content, finish, done = parse_sse_frame_content(frame)
-                    if content is not None:
+                    if done:
+                        if stream_state != "Finished":
+                            return StreamSample(
+                                ok=False, error=f"[DONE] in unexpected state {stream_state}"
+                            )
+                        stream_state = "DoneSeen"
+                    elif finish:
+                        if stream_state != "StreamingContent" or content is not None:
+                            return StreamSample(
+                                ok=False, error=f"finish_reason in unexpected state {stream_state}"
+                            )
+                        stream_state = "Finished"
+                    elif content is not None:
+                        if stream_state != "StreamingContent":
+                            return StreamSample(
+                                ok=False, error=f"content in unexpected state {stream_state}"
+                            )
                         if ttft_ms is None:
                             ttft_ms = (time.perf_counter() - t_start) * 1000.0
                         pieces.append(content)
-                    if finish:
-                        saw_finish = True
-                    if done:
-                        saw_done = True
+                    else:
+                        if stream_state != "StreamingContent":
+                            return StreamSample(
+                                ok=False, error=f"extra frame in unexpected state {stream_state}"
+                            )
 
             if sse_buf:
                 return StreamSample(ok=False, error="unterminated trailing SSE bytes")
             t_end = time.perf_counter()
             full_text = "".join(pieces)
-            if not saw_finish or not saw_done:
+            if stream_state != "DoneSeen":
                 return StreamSample(
                     ok=False,
-                    error=f"missing terminal markers (finish={saw_finish}, done={saw_done})",
+                    error=f"incomplete terminal sequence (final state={stream_state})",
                 )
             if ttft_ms is None:
                 return StreamSample(ok=False, error="no non-empty delta.content observed")
@@ -563,9 +579,9 @@ class SlowBlockingClient:
             if not head.startswith(b"HTTP/1.1 200 "):
                 return False, f"non-200 status: {head[:40]!r}"
             pieces: list[str] = []
+            sse_buf = bytearray()
             chunks_read = 0
-            saw_finish = False
-            saw_done = False
+            stream_state = "StreamingContent"  # StreamingContent -> Finished -> DoneSeen
             while True:
                 line = self._read_until(b"\r\n")
                 size = int(line[:-2], 16)
@@ -581,19 +597,37 @@ class SlowBlockingClient:
                 if self._read_exact(2) != b"\r\n":
                     return False, "bad chunk CRLF"
                 chunks_read += 1
-                content, finish, done = parse_sse_frame_content(payload)
-                if content is not None:
-                    pieces.append(content)
-                if finish:
-                    saw_finish = True
-                if done:
-                    saw_done = True
+                sse_buf.extend(payload)
+                while True:
+                    idx = sse_buf.find(b"\n\n")
+                    if idx == -1:
+                        break
+                    frame = bytes(sse_buf[: idx + 2])
+                    del sse_buf[: idx + 2]
+                    content, finish, done = parse_sse_frame_content(frame)
+                    if done:
+                        if stream_state != "Finished":
+                            return False, f"[DONE] in unexpected state {stream_state}"
+                        stream_state = "DoneSeen"
+                    elif finish:
+                        if stream_state != "StreamingContent" or content is not None:
+                            return False, f"finish_reason in unexpected state {stream_state}"
+                        stream_state = "Finished"
+                    elif content is not None:
+                        if stream_state != "StreamingContent":
+                            return False, f"content in unexpected state {stream_state}"
+                        pieces.append(content)
+                    else:
+                        if stream_state != "StreamingContent":
+                            return False, f"extra frame in unexpected state {stream_state}"
                 if chunks_read == 1 and initial_pause_s > 0:
                     time.sleep(initial_pause_s)
                 elif per_chunk_pause_s > 0 and chunks_read % 4 == 0:
                     time.sleep(per_chunk_pause_s)
-            if not saw_finish or not saw_done:
-                return False, f"missing terminal markers (finish={saw_finish}, done={saw_done})"
+            if sse_buf:
+                return False, "unterminated trailing SSE bytes"
+            if stream_state != "DoneSeen":
+                return False, f"incomplete terminal sequence (final state={stream_state})"
             actual = "".join(pieces)
             if actual != expected_text:
                 return False, f"slow consumer output mismatch ({len(actual)} vs {len(expected_text)})"
@@ -946,7 +980,10 @@ async def run_group4(
             per_chunk_pause_s = 0.002 if quick else 0.005
 
             def _run_slow_one() -> tuple[bool, str | None]:
-                client = SlowBlockingClient(fg.port, rcvbuf=4096)
+                try:
+                    client = SlowBlockingClient(fg.port, rcvbuf=4096)
+                except Exception as exc:
+                    return False, f"{type(exc).__name__}: {exc}"
                 return client.run_slow_drain(
                     slow_req,
                     initial_pause_s=initial_pause_s,
@@ -1028,15 +1065,19 @@ async def run_group4(
 
             await asyncio.gather(*(_cancel_one(i) for i in range(cancel_streams)))
 
-            # Poll for abort timestamps without aborting failure collection on partial timeout.
+            # Poll for abort timestamps without aborting failure collection on partial timeout/transport errors.
             try:
                 aborts_resp = await poll_until(
                     lambda: http_get_json(mock.port, "/_control/aborts"),
                     lambda d: all(sid in d["aborts"] for sid in close_times),
                     timeout=5.0,
                 )
-            except RuntimeError:
-                aborts_resp = await http_get_json(mock.port, "/_control/aborts")
+            except (RuntimeError, asyncio.TimeoutError, OSError) as exc:
+                cancel_errors.append(f"aborts_poll: {type(exc).__name__}: {exc}")
+                try:
+                    aborts_resp = await http_get_json(mock.port, "/_control/aborts")
+                except (RuntimeError, asyncio.TimeoutError, OSError):
+                    aborts_resp = {"aborts": {}}
 
             try:
                 await poll_until(
@@ -1044,7 +1085,7 @@ async def run_group4(
                     lambda s: s["active_connections"] == 0,
                     timeout=5.0,
                 )
-            except RuntimeError:
+            except (RuntimeError, asyncio.TimeoutError, OSError):
                 pass
             try:
                 post_stats = await poll_until(
@@ -1056,8 +1097,16 @@ async def run_group4(
                     ),
                     timeout=5.0,
                 )
-            except RuntimeError:
-                post_stats = await http_get_json(fg.port, "/stats")
+            except (RuntimeError, asyncio.TimeoutError, OSError):
+                try:
+                    post_stats = await http_get_json(fg.port, "/stats")
+                except (RuntimeError, asyncio.TimeoutError, OSError):
+                    post_stats = {
+                        "open_fds": -1,
+                        "peak_in_flight": 0,
+                        "in_flight": -1,
+                        "close_reasons": {},
+                    }
         finally:
             sampler.stop()
 
@@ -1347,22 +1396,18 @@ def validate_result_schema_and_correctness(report: dict[str, Any]) -> None:
 
     # Reconcile Group 4 close reasons with attempted slow consumers & active cancellations!
     cr = res["close_reasons"]
-    assert cr["normal_completion"] == g4["slow_consumers"]["completed"], (
+    assert cr.get("normal_completion") == g4["slow_consumers"]["completed"], (
         f"group4 normal_completion mismatch: {cr}"
     )
-    assert cr["client_disconnected"] == g4["cancellations"]["attempted"], (
+    assert cr.get("client_disconnected") == g4["cancellations"]["attempted"], (
         f"group4 client_disconnected mismatch: {cr}"
     )
-    for err_reason in (
-        "upstream_error",
-        "redaction_error",
-        "event_overflow",
-        "downstream_write_timeout",
-        "stream_idle_timeout",
-        "downstream_error",
-        "internal_error",
-    ):
-        assert cr.get(err_reason, 0) == 0, f"unexpected group4 {err_reason}: {cr}"
+    unexpected = {
+        k: v
+        for k, v in cr.items()
+        if k not in {"normal_completion", "client_disconnected"} and v != 0
+    }
+    assert not unexpected, f"unexpected nonzero group4 close_reasons: {unexpected}"
 
 
 def _fmt_ms(val: float | None) -> str:
