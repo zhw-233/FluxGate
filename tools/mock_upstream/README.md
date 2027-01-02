@@ -1,6 +1,6 @@
 # Mock SSE Upstream (`tools/mock_upstream/`)
 
-Zero-dependency Python 3 `asyncio` raw-TCP HTTP/1.1 + SSE mock upstream server for deterministic testing of FluxGate (`specs/001-streaming-proxy/spec.md`, `specs/002-lifecycle-backpressure/spec.md`).
+Zero-dependency Python 3 `asyncio` raw-TCP HTTP/1.1 + SSE mock upstream server for deterministic testing of FluxGate (`specs/001-streaming-proxy/spec.md`, `specs/002-lifecycle-backpressure/spec.md`, `specs/003-ac-redaction-bench/spec.md`).
 
 > **Test-only notice**: Diagnostic endpoints (`/_control/requests`, `/_control/stats`) expose recorded synthetic headers and bodies for automated verification. Never use real production credentials against this server, and call `POST /_control/reset` between benchmark samples so completed lockstep gate metadata and queued overrides do not accumulate across runs.
 
@@ -32,9 +32,11 @@ python3 -B -m unittest discover -v -s tools/mock_upstream -p "test_*.py"
   - `POST /_control/lockstep/ack`: acknowledge an already-sent event `seq` on an active lockstep gate `id` matching its monotonic `generation` (JSON `{"id":"...","generation":1,"seq":0}` or query `?id=...&generation=1&seq=0`; `generation` is embedded in each lockstep SSE event's `"id": "chatcmpl-lockstep-g<generation>-<seq>"` and exposed by `/_control/lockstep/status`). Returns `400` if malformed/missing fields and `409 Conflict` for inactive gates, stale generations, or unsent sequences.
   - `GET /_control/lockstep/status?id=...`: inspect `generation`, `sent`, `acked`, `active`, `abandoned`, `timed_out`, and `completed` state.
   - `POST /_control/lockstep/reset`: abort/retire active owner(s) and clear one or all lockstep gates (monotonic generations never repeat).
+  - `POST /_control/custom/ack`, `GET /_control/custom/status?id=...`, `POST /_control/custom/reset`: generation-tracked per-frame barrier controls for `custom_sse` (independent of downstream content receipt).
+  - `GET /_control/aborts[?stream_id=...]`: inspect per-`stream_id` monotonic abort timestamps (also surfaced in `/_control/stats` under `abort_timestamps`).
   - `POST /_control/next_scenario`: enqueue a non-empty JSON parameter/scenario override object for the next `/v1/chat/completions` request.
   - `GET /_control/requests`: inspect recently received `/v1/chat/completions` requests (method, headers, body).
-  - `GET /_control/stats`: inspect data-plane-only (`/v1/chat/completions`) live diagnostics (`generation`, `active_connections`, `total_connections`, `entered_streams`, `completed_streams`, `aborted_streams`, `burst_events_written`, `interim_responses_sent`, `last_abort_monotonic`, and `scenarios`). Excludes `/_control/*` and `/healthz` connections.
+  - `GET /_control/stats`: inspect data-plane-only (`/v1/chat/completions`) live diagnostics (`generation`, `active_connections`, `total_connections`, `entered_streams`, `completed_streams`, `aborted_streams`, `burst_events_written`, `interim_responses_sent`, `last_abort_monotonic`, `abort_timestamps`, and `scenarios`). Excludes `/_control/*` and `/healthz` connections.
   - `POST /_control/reset`: reset stats counters (incrementing `generation`), clear recorded requests and queued overrides, and abort/retire all active lockstep gates and data-plane streams.
 
 ## Supported Scenarios
@@ -60,3 +62,5 @@ python3 -B -m unittest discover -v -s tools/mock_upstream -p "test_*.py"
 | `role_then_stall` | Immediately writes `200 text/event-stream` + one `role`-only SSE event, increments `entered_streams`, stalls `stall_ms` (default `1000`) while monitoring for early EOF/reset, then emits content (`content`) + `[DONE]`. |
 | `slow_error_body` | Writes HTTP `status` (default `500`) with `Content-Length: total_bytes` (default `100`) and `initial_bytes` (default `10`), increments `entered_streams`, stalls `stall_ms` while monitoring for early EOF/reset, then writes remaining bytes. |
 | `burst_stream` | Sets explicit small write watermarks (`write_high_water` default `16384`, `write_low_water` default `4096`), streams `event_count` (default `4096`) SSE events of `event_bytes` (default `4096`), incrementing `burst_events_written` only after each `drain()` completes, and aborts promptly on peer disconnect. |
+| `custom_sse` | Emits caller-defined SSE `frames` (plain string or `{"text"\|"hex"\|"base64", "delay_ms", "barrier"}`), optional `prefix_text`/`prefix_hex`/`prefix_base64` (e.g. UTF-8 BOM), generation-tracked per-frame barriers (`gate_id`, `barrier`, `/_control/custom/*`), deterministic wire fragmentation (`fragment`, `seed`, `min_chunk`, `max_chunk`), optional `close_delimited`, and abrupt aborts (`finish_http: false`, `abort_after_frames`, `abort_mid_chunk`, `abort_raw_hex`). |
+| `bench_stream` | Fixed-seed, fixed-length deterministic SSE workload (`mode`: `clean` \| `pattern_rich`, `seed`, `event_count`, `chunk_chars`, `pattern_every`, `patterns`, `interval_ms`, `initial_delay_ms`, `stall_after_events`, `stall_ms`, `stream_id`) with pre-encoded chunk caching and immediate disconnect abort tracking. |

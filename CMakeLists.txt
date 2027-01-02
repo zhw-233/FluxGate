@@ -162,4 +162,20 @@ if(BUILD_TESTING)
       --fluxgate-bin "$<TARGET_FILE:fluxgate>"
   )
   set_tests_properties(e2e_lifecycle_backpressure PROPERTIES TIMEOUT 180)
+
+  add_test(
+    NAME e2e_redaction_helpers
+    COMMAND
+      Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/test_redaction_diff.py"
+      --self-test-helpers
+  )
+  set_tests_properties(e2e_redaction_helpers PROPERTIES TIMEOUT 60)
+
+  add_test(
+    NAME e2e_redaction_diff
+    COMMAND
+      Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/test_redaction_diff.py"
+      --fluxgate-bin "$<TARGET_FILE:fluxgate>"
+  )
+  set_tests_properties(e2e_redaction_diff PROPERTIES TIMEOUT 180)
 endif()

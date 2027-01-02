@@ -2022,6 +2022,348 @@ class MockUpstreamServerTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_custom_sse_text_hex_base64_prefix_and_fragment(self) -> None:
+        import base64
+
+        f0 = 'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
+        f1_raw = b'data: {"bad":"\x00\xff"}\n\n'
+        f2_raw = b"data: [DONE]\n\n"
+        payload = {
+            "model": "mock-custom-sse",
+            "mock": {
+                "prefix_hex": "efbbbf",
+                "frames": [
+                    f0,
+                    {"hex": f1_raw.hex()},
+                    {"base64": base64.b64encode(f2_raw).decode("ascii")},
+                ],
+                "fragment": True,
+                "seed": 1234,
+                "min_chunk": 1,
+                "max_chunk": 5,
+            },
+        }
+        raw1 = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        raw2 = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        self.assertEqual(raw1, raw2)
+        status, headers, _, body = split_http_response(raw1)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["transfer-encoding"].lower(), "chunked")
+        decoded, complete = decode_chunked_body(body)
+        self.assertTrue(complete)
+        self.assertEqual(decoded, b"\xef\xbb\xbf" + f0.encode("utf-8") + f1_raw + f2_raw)
+
+    async def test_custom_sse_barriers_control_and_generation_isolation(self) -> None:
+        gate_id = "custom-barrier-1"
+        body = json.dumps(
+            {
+                "model": "mock-custom-sse",
+                "mock": {
+                    "gate_id": gate_id,
+                    "barrier": True,
+                    "step_timeout_ms": 3000,
+                    "frames": [
+                        "data: frame-0\n\n",
+                        ":sync\n\n",
+                        "data: [DONE]\n\n",
+                    ],
+                },
+            }
+        ).encode("utf-8")
+
+        r, w = await asyncio.open_connection(self.host, self.port)
+        client = _IncrementalChunkClient(r, w)
+        try:
+            w.write(
+                (
+                    f"POST /v1/chat/completions HTTP/1.1\r\n"
+                    f"Host: {self.host}:{self.port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + body
+            )
+            await w.drain()
+
+            head = await client.read_until(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 200 OK"))
+            c0 = await client.read_one_http_chunk()
+            self.assertEqual(c0, b"data: frame-0\n\n")
+
+            # Discover generation via /_control/custom/status without inspecting content.
+            st_raw = await raw_request(
+                self.host, self.port, "GET", f"/_control/custom/status?id={gate_id}"
+            )
+            st_code, _, _, st_body = split_http_response(st_raw)
+            self.assertEqual(st_code, 200)
+            st = json.loads(st_body)
+            self.assertTrue(st["active"])
+            self.assertEqual(st["sent"], [0])
+            self.assertEqual(st["acked"], [])
+            gen = st["generation"]
+            self.assertIsInstance(gen, int)
+
+            # Duplicate active gate_id must return 409 Conflict.
+            dup_raw = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                body=body,
+            )
+            self.assertEqual(split_http_response(dup_raw)[0], 409)
+
+            # Stale generation and unsent seq must return 409.
+            for bad in (
+                {"id": gate_id, "generation": gen + 1, "seq": 0},
+                {"id": gate_id, "generation": gen, "seq": 1},
+            ):
+                resp = await raw_request(
+                    self.host,
+                    self.port,
+                    "POST",
+                    "/_control/custom/ack",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps(bad).encode("utf-8"),
+                )
+                self.assertEqual(split_http_response(resp)[0], 409)
+
+            # Verify frame 1 is still gated before ACK.
+            with self.assertRaises(asyncio.TimeoutError):
+                await client.read_one_http_chunk(timeout_s=0.05)
+
+            for seq, expected in ((0, b":sync\n\n"), (1, b"data: [DONE]\n\n")):
+                ack_raw = await raw_request(
+                    self.host,
+                    self.port,
+                    "POST",
+                    "/_control/custom/ack",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"id": gate_id, "generation": gen, "seq": seq}).encode("utf-8"),
+                )
+                self.assertEqual(split_http_response(ack_raw)[0], 200)
+                self.assertEqual(await client.read_one_http_chunk(), expected)
+
+            # Ack final frame 2 and verify clean 0\r\n\r\n termination.
+            ack2 = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/_control/custom/ack",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"id": gate_id, "generation": gen, "seq": 2}).encode("utf-8"),
+            )
+            self.assertEqual(split_http_response(ack2)[0], 200)
+            self.assertEqual(await client.read_one_http_chunk(), b"")
+
+            st_final = json.loads(
+                split_http_response(
+                    await raw_request(
+                        self.host, self.port, "GET", f"/_control/custom/status?id={gate_id}"
+                    )
+                )[3]
+            )
+            self.assertFalse(st_final["active"])
+            self.assertTrue(st_final["completed"])
+            self.assertEqual(st_final["sent"], [0, 1, 2])
+            self.assertEqual(st_final["acked"], [0, 1, 2])
+        finally:
+            await client.close()
+
+    async def test_custom_sse_abort_mid_chunk_and_validation(self) -> None:
+        raw = await raw_request(
+            self.host,
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "model": "mock-custom-sse",
+                    "mock": {
+                        "stream_id": "abort-custom-1",
+                        "frames": ["data: ok\n\n", "data: secret\n\n", "data: [DONE]\n\n"],
+                        "abort_after_frames": 2,
+                        "abort_mid_chunk": True,
+                    },
+                }
+            ).encode("utf-8"),
+        )
+        status, _, _, body = split_http_response(raw)
+        self.assertEqual(status, 200)
+        chunks, complete = decode_chunked_chunks(body)
+        self.assertFalse(complete)
+        self.assertEqual(chunks[:2], [b"data: ok\n\n", b"data: secret\n\n"])
+        self.assertIn(b"truncated", body)
+
+        aborts_raw = await raw_request(
+            self.host, self.port, "GET", "/_control/aborts?stream_id=abort-custom-1"
+        )
+        aborts_status, _, _, aborts_body = split_http_response(aborts_raw)
+        self.assertEqual(aborts_status, 200)
+        aborts_json = json.loads(aborts_body)
+        self.assertEqual(aborts_json["stream_id"], "abort-custom-1")
+        self.assertIsInstance(aborts_json["aborted_at_monotonic"], float)
+
+        # Invalid custom_sse configs must return 400 pre-commit.
+        for bad_mock in (
+            {"frames": []},
+            {"frames": [{"text": "a", "hex": "61"}]},
+            {"frames": [{"hex": "zz"}]},
+            {"frames": [{"base64": "not-valid-b64!"}]},
+            {"frames": ["a"], "abort_after_frames": 5},
+        ):
+            bad_raw = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"model": "mock-custom-sse", "mock": bad_mock}).encode("utf-8"),
+            )
+            self.assertEqual(split_http_response(bad_raw)[0], 400)
+
+    async def test_bench_stream_determinism_and_cross_boundary_patterns(self) -> None:
+        patterns = ["SECRET_TOKEN_ALPHA_01", "APIKEY_BETA_99887766"]
+
+        async def fetch(mode: str) -> list[str]:
+            raw = await raw_request(
+                self.host,
+                self.port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(
+                    {
+                        "model": "mock-bench-stream",
+                        "mock": {
+                            "mode": mode,
+                            "seed": 777,
+                            "event_count": 32,
+                            "chunk_chars": 16,
+                            "pattern_every": 4,
+                            "patterns": patterns,
+                        },
+                    }
+                ).encode("utf-8"),
+            )
+            status, _, _, body = split_http_response(raw)
+            self.assertEqual(status, 200)
+            chunks, complete = decode_chunked_chunks(body)
+            self.assertTrue(complete)
+            self.assertEqual(chunks[-1], b"data: [DONE]\n\n")
+            deltas: list[str] = []
+            for ch in chunks[:-1]:
+                obj = json.loads(ch[6:-2].decode("utf-8"))
+                content = obj["choices"][0]["delta"].get("content")
+                if content:
+                    deltas.append(content)
+            return deltas
+
+        clean_1 = await fetch("clean")
+        clean_2 = await fetch("clean")
+        rich_1 = await fetch("pattern_rich")
+        rich_2 = await fetch("pattern_rich")
+
+        self.assertEqual(clean_1, clean_2)
+        self.assertEqual(rich_1, rich_2)
+        self.assertEqual(len(clean_1), 32)
+        self.assertEqual(len(rich_1), 32)
+        self.assertEqual([len(x) for x in clean_1], [16] * 32)
+        self.assertEqual([len(x) for x in rich_1], [16] * 32)
+
+        clean_full = "".join(clean_1)
+        rich_full = "".join(rich_1)
+        for pat in patterns:
+            self.assertNotIn(pat, clean_full)
+            self.assertIn(pat, rich_full)
+            # Every pattern length > 16 so it must span across events, never inside a single chunk.
+            self.assertTrue(all(pat not in piece for piece in rich_1))
+
+    async def test_per_stream_abort_timestamps_for_concurrent_cancellations(self) -> None:
+        async def open_and_cancel(stream_id: str, delay_before_close_s: float) -> float:
+            r, w = await asyncio.open_connection(self.host, self.port)
+            client = _IncrementalChunkClient(r, w)
+            try:
+                body = json.dumps(
+                    {
+                        "model": "mock-bench-stream",
+                        "mock": {
+                            "stream_id": stream_id,
+                            "mode": "clean",
+                            "event_count": 8,
+                            "stall_after_events": 1,
+                            "stall_ms": 5000,
+                        },
+                    }
+                ).encode("utf-8")
+                w.write(
+                    (
+                        f"POST /v1/chat/completions HTTP/1.1\r\n"
+                        f"Host: {self.host}:{self.port}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    + body
+                )
+                await w.drain()
+                await client.read_until(b"\r\n\r\n")
+                await client.read_one_http_chunk()  # role
+                await client.read_one_http_chunk()  # first content event -> now stalled
+                await asyncio.sleep(delay_before_close_s)
+                t_close = time.monotonic()
+                await client.close()
+                return t_close
+            except Exception:
+                await client.close()
+                raise
+
+        t_a, t_b = await asyncio.gather(
+            open_and_cancel("stream-a", 0.01),
+            open_and_cancel("stream-b", 0.06),
+        )
+        stats = await self._wait_stats(
+            lambda s: s["active_connections"] == 0 and s["aborted_streams"] == 2
+        )
+        aborts = stats["abort_timestamps"]
+        self.assertIn("stream-a", aborts)
+        self.assertIn("stream-b", aborts)
+        self.assertGreaterEqual(aborts["stream-a"], t_a - 0.05)
+        self.assertGreaterEqual(aborts["stream-b"], t_b - 0.05)
+        self.assertGreater(aborts["stream-b"], aborts["stream-a"])
+
+        # Verify GET /_control/aborts exposes all entries and reset clears them.
+        all_raw = await raw_request(self.host, self.port, "GET", "/_control/aborts")
+        self.assertEqual(split_http_response(all_raw)[0], 200)
+        all_aborts = json.loads(split_http_response(all_raw)[3])
+        self.assertEqual(set(all_aborts["aborts"].keys()), {"stream-a", "stream-b"})
+
+        reset_raw = await raw_request(self.host, self.port, "POST", "/_control/reset")
+        self.assertEqual(split_http_response(reset_raw)[0], 200)
+        after_reset = json.loads(
+            split_http_response(
+                await raw_request(self.host, self.port, "GET", "/_control/aborts")
+            )[3]
+        )
+        self.assertEqual(after_reset["aborts"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

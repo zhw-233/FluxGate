@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 from collections import deque
 from dataclasses import dataclass, field
 import json
@@ -49,6 +51,20 @@ FINAL_HTTP_CHUNK = b"0\r\n\r\n"
 MAX_INCOMING_HEADER_BYTES = 2 * 1024 * 1024
 MAX_INCOMING_BODY_BYTES = 16 * 1024 * 1024
 MAX_RECORDED_REQUESTS = 64
+MAX_ABORT_TIMESTAMPS = 65536
+MAX_CUSTOM_SSE_TOTAL_BYTES = 32 * 1024 * 1024
+MAX_BENCH_CACHE_ENTRIES = 64
+
+DEFAULT_BENCH_PATTERNS: tuple[str, ...] = (
+    "SECRET_TOKEN_ALPHA_01",
+    "APIKEY_BETA_99887766",
+    "INTERNAL_KEY_GAMMA_42",
+    "CREDENTIAL_DELTA_7788",
+    "PRIVATE_SIGN_EPSILON",
+    "AUTH_BEARER_ZETA_0099",
+    "SESSION_SALT_ETA_1234",
+    "TOKEN_OMEGA_55443322",
+)
 
 # Strict full-string anchors (\A...\Z) so trailing bare LF never matches `$`.
 # RFC 9110 §5.6.2 token characters (tchar).
@@ -220,6 +236,17 @@ class ScenarioParams:
             if normalized in {"0", "false", "no", "off"}:
                 return False
         raise ValueError(f"invalid boolean for parameter {key!r}: {raw!r}")
+
+    def get_list(self, key: str, default: list[Any] | None = None) -> list[Any] | None:
+        if key in self._body_mock and self._body_mock[key] is not None:
+            raw = self._body_mock[key]
+        elif key in self._override and self._override[key] is not None:
+            raw = self._override[key]
+        else:
+            return default
+        if not isinstance(raw, list):
+            raise ValueError(f"parameter {key!r} must be a list")
+        return raw
 
 
 class ResponseChannel:
@@ -922,9 +949,13 @@ class _DataStreamTracker:
         self._server = server
         self._stream_id = stream_id
         self._generation = generation
+        self._client_stream_id: str | None = None
         self._entered = False
         self._outcome: str | None = None
         self._closed = False
+
+    def set_client_stream_id(self, client_stream_id: str | None) -> None:
+        self._client_stream_id = client_stream_id
 
     def record_scenario(self, scenario: str) -> None:
         if self._generation == self._server._stats_generation:
@@ -951,8 +982,11 @@ class _DataStreamTracker:
             return
         self._outcome = "aborted"
         if self._generation == self._server._stats_generation:
+            ts = time.monotonic()
             self._server._aborted_streams += 1
-            self._server._last_abort_monotonic = time.monotonic()
+            self._server._last_abort_monotonic = ts
+            if self._client_stream_id is not None:
+                self._server._record_abort_timestamp(self._client_stream_id, ts)
 
     def record_burst_event(self) -> None:
         if self._generation == self._server._stats_generation:
@@ -969,6 +1003,135 @@ class _DataStreamTracker:
         if self._outcome is None:
             self.mark_aborted()
         self._server._active_data_streams.pop(self._stream_id, None)
+
+
+@dataclass(frozen=True)
+class _CustomFrame:
+    data: bytes
+    delay_ms: float = 0.0
+    barrier: bool | None = None
+
+
+def _decode_custom_bytes(
+        *,
+        text: Any = None,
+        hex_str: Any = None,
+        b64_str: Any = None,
+        label: str,
+) -> bytes:
+    provided = sum(1 for v in (text, hex_str, b64_str) if v is not None)
+    if provided != 1:
+        raise ValueError(f"{label} must specify exactly one of 'text', 'hex', or 'base64'")
+    if text is not None:
+        if not isinstance(text, str):
+            raise ValueError(f"{label} 'text' must be a string")
+        return text.encode("utf-8")
+    if hex_str is not None:
+        if not isinstance(hex_str, str):
+            raise ValueError(f"{label} 'hex' must be a string")
+        try:
+            return bytes.fromhex(hex_str)
+        except ValueError as exc:
+            raise ValueError(f"{label} has invalid hex: {exc}") from exc
+    if not isinstance(b64_str, str):
+        raise ValueError(f"{label} 'base64' must be a string")
+    try:
+        return base64.b64decode(b64_str, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"{label} has invalid base64: {exc}") from exc
+
+
+def build_bench_stream_chunks(
+        *,
+        mode: str,
+        seed: int,
+        event_count: int,
+        chunk_chars: int,
+        pattern_every: int,
+        include_role: bool,
+        patterns: tuple[str, ...],
+        model: str,
+) -> tuple[bytes, ...]:
+    """Deterministically build pre-encoded HTTP chunks for `bench_stream`.
+
+    `clean` and `pattern_rich` share the exact same event_count and per-event
+    character length (`chunk_chars`). In `pattern_rich`, patterns are spliced
+    across event boundaries at deterministic offsets.
+    """
+    if mode not in {"clean", "pattern_rich"}:
+        raise ValueError(f"bench_stream mode must be 'clean' or 'pattern_rich', got {mode!r}")
+
+    rng = random.Random(seed)
+    total_chars = event_count * chunk_chars
+    # Deterministic lowercase-only vocabulary (clean relative to uppercase benchmark patterns).
+    clean_words = (
+        "alpha ", "bravo ", "charlie ", "delta ", "echo ", "foxtrot ",
+        "golf ", "hotel ", "india ", "juliet ", "kilo ", "lima ",
+        "mike ", "november ", "oscar ", "papa ", "quebec ", "romeo ",
+        "sierra ", "tango ", "uniform ", "victor ", "whiskey ", "xray ",
+        "yankee ", "zulu ",
+    )
+    parts: list[str] = []
+    acc = 0
+    while acc < total_chars:
+        word = clean_words[rng.randrange(len(clean_words))]
+        parts.append(word)
+        acc += len(word)
+    chars = list("".join(parts)[:total_chars])
+
+    if mode == "pattern_rich" and patterns:
+        eligible = [p for p in patterns if p and len(p) <= total_chars]
+        if eligible:
+            # Place patterns across event boundaries every `pattern_every` events,
+            # guaranteeing no overlap with previously spliced patterns.
+            min_next_start = 0
+            p_idx = 0
+            for ev in range(1, event_count):
+                if ev % pattern_every != 0:
+                    continue
+                pat = eligible[p_idx % len(eligible)]
+                p_idx += 1
+                boundary = ev * chunk_chars
+                if len(pat) == 1:
+                    start = boundary
+                else:
+                    # Place across boundary: at least 1 char before and 1 char at/after boundary.
+                    left = rng.randint(1, min(len(pat) - 1, boundary))
+                    start = boundary - left
+                end = start + len(pat)
+                if start < min_next_start or end > total_chars:
+                    continue
+                chars[start:end] = list(pat)
+                min_next_start = end + 1
+
+    full_text = "".join(chars)
+    encoded_frames: list[bytes] = []
+    if include_role:
+        role_json = make_openai_chunk_json(
+            role="assistant",
+            content="",
+            model=model,
+            chunk_id=f"chatcmpl-bench-{seed}-role",
+        )
+        encoded_frames.append(encode_http_chunk(f"data: {role_json}\n\n".encode("utf-8")))
+
+    for seq in range(event_count):
+        piece = full_text[seq * chunk_chars : (seq + 1) * chunk_chars]
+        ev_json = make_openai_chunk_json(
+            content=piece,
+            model=model,
+            chunk_id=f"chatcmpl-bench-{seed}-{seq:06d}",
+        )
+        encoded_frames.append(encode_http_chunk(f"data: {ev_json}\n\n".encode("utf-8")))
+
+    finish_json = make_openai_chunk_json(
+        finish_reason="stop",
+        model=model,
+        chunk_id=f"chatcmpl-bench-{seed}-fin",
+    )
+    encoded_frames.append(encode_http_chunk(f"data: {finish_json}\n\n".encode("utf-8")))
+    encoded_frames.append(encode_http_chunk(b"data: [DONE]\n\n"))
+    return tuple(encoded_frames)
 
 
 KNOWN_SCENARIOS = {
@@ -992,6 +1155,8 @@ KNOWN_SCENARIOS = {
     "role_then_stall",
     "slow_error_body",
     "burst_stream",
+    "custom_sse",
+    "bench_stream",
 }
 
 MODEL_SCENARIO_ALIASES = {
@@ -1012,6 +1177,8 @@ MODEL_SCENARIO_ALIASES = {
     "role-then-stall": "role_then_stall",
     "slow-error-body": "slow_error_body",
     "burst-stream": "burst_stream",
+    "custom-sse": "custom_sse",
+    "bench-stream": "bench_stream",
 }
 
 
@@ -1029,6 +1196,8 @@ class MockUpstreamServer:
         self._active_channels: set[ResponseChannel] = set()
         self._lockstep_gates: dict[str, LockstepGate] = {}
         self._next_lockstep_generation: int = 0
+        self._custom_gates: dict[str, LockstepGate] = {}
+        self._next_custom_generation: int = 0
         self._next_scenarios: deque[dict[str, Any]] = deque()
         self.requests: deque[HttpRequest] = deque(maxlen=MAX_RECORDED_REQUESTS)
         # Data-plane-only (/v1/chat/completions) diagnostics state.
@@ -1042,7 +1211,9 @@ class MockUpstreamServer:
         self._burst_events_written: int = 0
         self._interim_responses_sent: int = 0
         self._last_abort_monotonic: float | None = None
+        self._abort_timestamps: dict[str, float] = {}
         self._scenario_counts: dict[str, int] = {}
+        self._bench_cache: dict[tuple[Any, ...], tuple[bytes, ...]] = {}
 
     @property
     def host(self) -> str:
@@ -1141,6 +1312,94 @@ class MockUpstreamServer:
         if owner_tasks:
             await asyncio.gather(*owner_tasks, return_exceptions=True)
 
+    def _record_abort_timestamp(self, client_stream_id: str, ts: float) -> None:
+        if (
+            client_stream_id not in self._abort_timestamps
+            and len(self._abort_timestamps) >= MAX_ABORT_TIMESTAMPS
+        ):
+            oldest = next(iter(self._abort_timestamps))
+            del self._abort_timestamps[oldest]
+        self._abort_timestamps[client_stream_id] = ts
+
+    def ack_custom(self, gate_id: str, seq: int, generation: int) -> LockstepGate:
+        gate = self._custom_gates.get(gate_id)
+        if gate is None or not gate.active:
+            raise LockstepConflictError(f"no active custom gate for id {gate_id!r}")
+        gate.ack(seq, generation)
+        return gate
+
+    async def reset_custom(self, gate_id: str | None = None) -> None:
+        """Retire and abort any active custom_sse gate owners before removing target gate(s)."""
+        if gate_id is None:
+            targets = list(self._custom_gates.items())
+            self._custom_gates.clear()
+        else:
+            gate = self._custom_gates.pop(gate_id, None)
+            targets = [(gate_id, gate)] if gate is not None else []
+
+        owner_tasks: list[asyncio.Task[None]] = []
+        current_task = asyncio.current_task()
+        for _, gate in targets:
+            if gate.active:
+                gate.active = False
+                gate.abandoned = True
+                if gate.owner_channel is not None:
+                    gate.owner_channel.abort()
+                if (
+                        gate.owner_task is not None
+                        and gate.owner_task is not current_task
+                        and not gate.owner_task.done()
+                ):
+                    gate.owner_task.cancel()
+                    owner_tasks.append(gate.owner_task)
+        if owner_tasks:
+            await asyncio.gather(*owner_tasks, return_exceptions=True)
+
+    def get_custom_status(self, gate_id: str) -> dict[str, Any]:
+        gate = self._custom_gates.get(gate_id)
+        if gate is None:
+            return {
+                "id": gate_id,
+                "generation": None,
+                "sent": [],
+                "acked": [],
+                "active": False,
+                "abandoned": False,
+                "timed_out": False,
+                "completed": False,
+            }
+        return gate.to_dict(gate_id)
+
+    def _acquire_exclusive_custom_gate(
+            self, gate_id: str, channel: ResponseChannel
+    ) -> LockstepGate:
+        existing = self._custom_gates.get(gate_id)
+        if existing is not None and existing.active:
+            raise LockstepConflictError(
+                f"custom gate {gate_id!r} is already owned by an active stream"
+            )
+        self._next_custom_generation += 1
+        gate = LockstepGate(
+            generation=self._next_custom_generation,
+            owner_task=asyncio.current_task(),
+            owner_channel=channel,
+            active=True,
+        )
+        self._custom_gates[gate_id] = gate
+        return gate
+
+    def get_aborts(self, stream_id: str | None = None) -> dict[str, Any]:
+        if stream_id is not None:
+            return {
+                "generation": self._stats_generation,
+                "stream_id": stream_id,
+                "aborted_at_monotonic": self._abort_timestamps.get(stream_id),
+            }
+        return {
+            "generation": self._stats_generation,
+            "aborts": dict(self._abort_timestamps),
+        }
+
     def get_stats(self) -> dict[str, Any]:
         """Return data-plane-only (/v1/chat/completions) live stats."""
         return {
@@ -1153,6 +1412,7 @@ class MockUpstreamServer:
             "burst_events_written": self._burst_events_written,
             "interim_responses_sent": self._interim_responses_sent,
             "last_abort_monotonic": self._last_abort_monotonic,
+            "abort_timestamps": dict(self._abort_timestamps),
             "scenarios": dict(self._scenario_counts),
         }
 
@@ -1170,12 +1430,14 @@ class MockUpstreamServer:
         self._burst_events_written = 0
         self._interim_responses_sent = 0
         self._last_abort_monotonic = None
+        self._abort_timestamps.clear()
         self._scenario_counts.clear()
 
         prior_entries = list(self._active_data_streams.values())
         self._active_data_streams.clear()
-        prior_gates = list(self._lockstep_gates.values())
+        prior_gates = list(self._lockstep_gates.values()) + list(self._custom_gates.values())
         self._lockstep_gates.clear()
+        self._custom_gates.clear()
 
         current_task = asyncio.current_task()
         tasks_to_await: list[asyncio.Task[None]] = []
@@ -1454,6 +1716,54 @@ class MockUpstreamServer:
             await write_json_response(channel, 200, {"status": "reset", "id": gate_id})
             return
 
+        if req.path == "/_control/custom/ack" and req.method == "POST":
+            payload = self._parse_json_object(req.body)
+            gate_id: Any = payload.get("id", "default")
+            if "id" in req.query and req.query["id"]:
+                gate_id = req.query["id"][0]
+            if not isinstance(gate_id, str) or not gate_id:
+                raise ValueError("id must be a non-empty string")
+
+            query_seq = req.query["seq"][0] if "seq" in req.query and req.query["seq"] else None
+            seq = self._parse_strict_int_param(
+                json_value=payload.get("seq"),
+                query_value=query_seq,
+                name="seq",
+                minimum=0,
+            )
+
+            query_gen = (
+                req.query["generation"][0]
+                if "generation" in req.query and req.query["generation"]
+                else None
+            )
+            generation = self._parse_strict_int_param(
+                json_value=payload.get("generation"),
+                query_value=query_gen,
+                name="generation",
+                minimum=1,
+            )
+
+            gate = self.ack_custom(gate_id, seq, generation)
+            await write_json_response(channel, 200, gate.to_dict(gate_id))
+            return
+
+        if req.path == "/_control/custom/status" and req.method == "GET":
+            gate_id = req.query.get("id", ["default"])[0]
+            await write_json_response(channel, 200, self.get_custom_status(gate_id))
+            return
+
+        if req.path == "/_control/custom/reset" and req.method == "POST":
+            gate_id = req.query.get("id", [None])[0]
+            await self.reset_custom(gate_id)
+            await write_json_response(channel, 200, {"status": "reset", "id": gate_id})
+            return
+
+        if req.path == "/_control/aborts" and req.method == "GET":
+            stream_id = req.query.get("stream_id", [None])[0]
+            await write_json_response(channel, 200, self.get_aborts(stream_id))
+            return
+
         if req.path == "/_control/next_scenario" and req.method == "POST":
             override = self._parse_json_object(req.body, require_non_empty=True)
             self.enqueue_next_scenario(override)
@@ -1548,6 +1858,11 @@ class MockUpstreamServer:
             tracker: _DataStreamTracker,
     ) -> None:
         scenario, model, inferred_status, params = self._resolve_request_context(req)
+        client_stream_id = params.get_str("x-mock-stream-id", "stream_id")
+        if client_stream_id is not None:
+            if not client_stream_id or len(client_stream_id) > 256:
+                raise ValueError("stream_id must be a non-empty string of at most 256 chars")
+            tracker.set_client_stream_id(client_stream_id)
         tracker.record_scenario(scenario)
 
         if scenario in {"basic", "openai"}:
@@ -1616,6 +1931,10 @@ class MockUpstreamServer:
             await self._scenario_slow_error_body(reader, channel, params, tracker)
         elif scenario == "burst_stream":
             await self._scenario_burst_stream(reader, channel, model, params, tracker)
+        elif scenario == "custom_sse":
+            await self._scenario_custom_sse(reader, channel, params, tracker)
+        elif scenario == "bench_stream":
+            await self._scenario_bench_stream(reader, channel, model, params, tracker)
         else:
             await write_json_response(
                 channel,
@@ -2383,6 +2702,546 @@ class MockUpstreamServer:
                 tracker.record_burst_event()
 
             channel.write(encode_http_chunk(b"data: [DONE]\n\n"))
+            channel.write(FINAL_HTTP_CHUNK)
+            if not await drain_or_eof(is_terminal=True):
+                tracker.mark_aborted()
+                return
+            tracker.mark_completed()
+        finally:
+            if not eof_task.done():
+                eof_task.cancel()
+            await asyncio.gather(eof_task, return_exceptions=True)
+
+    @staticmethod
+    def _sse_close_delimited_headers(content_type: str | None = None) -> bytes:
+        media_type = content_type or "text/event-stream; charset=utf-8"
+        if not media_type.isascii() or not media_type.isprintable():
+            raise ValueError("invalid content_type")
+        return (
+            "HTTP/1.1 200 OK\r\n"
+            f"Content-Type: {media_type}\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii")
+
+    async def _scenario_custom_sse(
+            self,
+            reader: asyncio.StreamReader,
+            channel: ResponseChannel,
+            params: ScenarioParams,
+            tracker: _DataStreamTracker,
+    ) -> None:
+        raw_frames = params.get_list("frames")
+        if raw_frames is None or not raw_frames:
+            raise ValueError("custom_sse requires a non-empty 'frames' list")
+        if len(raw_frames) > 100000:
+            raise ValueError("custom_sse supports at most 100000 frames")
+
+        default_barrier = params.get_bool("x-mock-barrier", "barrier", False)
+        gate_id = (
+            params.get_str("x-mock-gate-id", "gate_id")
+            or params.get_str("x-mock-custom-id", "custom_id")
+            or "default"
+        )
+        step_timeout_ms = params.get_float(
+            "x-mock-step-timeout-ms", "step_timeout_ms", 5000.0, minimum=10.0
+        )
+        step_timeout_s = step_timeout_ms / 1000.0
+
+        content_type = params.get_str("x-mock-content-type", "content_type")
+        close_delimited = params.get_bool("x-mock-close-delimited", "close_delimited", False)
+        finish_http = params.get_bool("x-mock-finish-http", "finish_http", True)
+        abort_after_frames = params.get_optional_int(
+            "x-mock-abort-after-frames",
+            "abort_after_frames",
+            None,
+            minimum=0,
+            maximum=len(raw_frames),
+        )
+        abort_mid_chunk = params.get_bool("x-mock-abort-mid-chunk", "abort_mid_chunk", False)
+        abort_raw_hex = params.get_str("x-mock-abort-raw-hex", "abort_raw_hex")
+        abort_raw_bytes = b""
+        if abort_raw_hex is not None:
+            try:
+                abort_raw_bytes = bytes.fromhex(abort_raw_hex)
+            except ValueError as exc:
+                raise ValueError(f"invalid abort_raw_hex: {exc}") from exc
+
+        prefix_text = params.get_str("x-mock-prefix-text", "prefix_text")
+        prefix_hex = params.get_str("x-mock-prefix-hex", "prefix_hex")
+        prefix_b64 = params.get_str("x-mock-prefix-base64", "prefix_base64")
+        prefix_bytes = b""
+        if any(v is not None for v in (prefix_text, prefix_hex, prefix_b64)):
+            prefix_bytes = _decode_custom_bytes(
+                text=prefix_text, hex_str=prefix_hex, b64_str=prefix_b64, label="prefix"
+            )
+
+        fragment = params.get_bool("x-mock-fragment", "fragment", False)
+        seed = params.get_int("x-mock-seed", "seed", 42)
+        min_chunk = params.get_int("x-mock-min-chunk", "min_chunk", 1, minimum=1, maximum=65536)
+        max_chunk = params.get_int(
+            "x-mock-max-chunk", "max_chunk", 7, minimum=min_chunk, maximum=65536
+        )
+        delay_ms = params.get_float("x-mock-delay-ms", "delay_ms", 0.0, minimum=0.0)
+        write_high = params.get_optional_int(
+            "x-mock-write-high-water", "write_high_water", None, minimum=1024, maximum=1048576
+        )
+        write_low = params.get_optional_int(
+            "x-mock-write-low-water", "write_low_water", None, minimum=0, maximum=1048576
+        )
+        if write_high is not None:
+            if write_low is None:
+                write_low = min(4096, write_high)
+            elif write_low > write_high:
+                raise ValueError("write_low_water must be <= write_high_water")
+
+        parsed_frames: list[_CustomFrame] = []
+        total_bytes = len(prefix_bytes) + len(abort_raw_bytes)
+        for idx, item in enumerate(raw_frames):
+            if isinstance(item, str):
+                data = item.encode("utf-8")
+                parsed_frames.append(_CustomFrame(data=data))
+            elif isinstance(item, dict):
+                data = _decode_custom_bytes(
+                    text=item.get("text"),
+                    hex_str=item.get("hex"),
+                    b64_str=item.get("base64"),
+                    label=f"frames[{idx}]",
+                )
+                raw_delay = item.get("delay_ms", 0.0)
+                if isinstance(raw_delay, bool) or not isinstance(raw_delay, (int, float)):
+                    raise ValueError(f"frames[{idx}].delay_ms must be a finite number")
+                f_delay = float(raw_delay)
+                if not math.isfinite(f_delay) or f_delay < 0.0:
+                    raise ValueError(f"frames[{idx}].delay_ms must be >= 0")
+                raw_barrier = item.get("barrier", None)
+                if raw_barrier is not None and not isinstance(raw_barrier, bool):
+                    raise ValueError(f"frames[{idx}].barrier must be a boolean")
+                parsed_frames.append(
+                    _CustomFrame(data=data, delay_ms=f_delay, barrier=raw_barrier)
+                )
+            else:
+                raise ValueError(f"frames[{idx}] must be a string or object")
+            total_bytes += len(parsed_frames[-1].data)
+            if total_bytes > MAX_CUSTOM_SSE_TOTAL_BYTES:
+                raise ValueError("custom_sse total frame bytes exceed 32 MiB cap")
+
+        should_abort = (not finish_http) or (abort_after_frames is not None)
+        frames_to_send = (
+            parsed_frames[:abort_after_frames]
+            if abort_after_frames is not None
+            else parsed_frames
+        )
+        frame_has_barrier = [
+            (f.barrier if f.barrier is not None else default_barrier) for f in frames_to_send
+        ]
+        any_barrier = any(frame_has_barrier)
+
+        headers = (
+            self._sse_close_delimited_headers(content_type)
+            if close_delimited
+            else self._sse_chunked_headers(content_type)
+        )
+
+        gate: LockstepGate | None = None
+        if any_barrier:
+            gate = self._acquire_exclusive_custom_gate(gate_id, channel)
+
+        transport = channel.writer.transport
+        if transport is not None and write_high is not None and write_low is not None:
+            transport.set_write_buffer_limits(high=write_high, low=write_low)
+
+        eof_task = asyncio.create_task(_wait_for_eof(reader)) if not any_barrier else None
+
+        async def drain_or_eof(*, is_terminal: bool = False) -> bool:
+            if eof_task is None:
+                await channel.drain()
+                return True if is_terminal else (not reader.at_eof())
+            if eof_task.done() or reader.at_eof():
+                return False
+            if (
+                write_high is not None
+                and transport is not None
+                and transport.get_write_buffer_size() >= write_high
+            ):
+                drain_task = asyncio.create_task(channel.drain())
+                try:
+                    done, _ = await asyncio.wait(
+                        {drain_task, eof_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if eof_task in done and drain_task not in done:
+                        drain_task.cancel()
+                        await asyncio.gather(drain_task, return_exceptions=True)
+                        return False
+                    await drain_task
+                finally:
+                    if not drain_task.done():
+                        drain_task.cancel()
+                    await asyncio.gather(drain_task, return_exceptions=True)
+            else:
+                await channel.drain()
+            if is_terminal:
+                return True
+            return not (eof_task.done() or reader.at_eof())
+
+        async def sleep_or_eof(delay_s: float) -> bool:
+            if eof_task is None:
+                return await wait_delay_or_disconnect(reader, delay_s) == "elapsed"
+            if eof_task.done() or reader.at_eof():
+                return False
+            if delay_s <= 0.0:
+                await asyncio.sleep(0)
+                return not (eof_task.done() or reader.at_eof())
+            done, _ = await asyncio.wait(
+                {eof_task},
+                timeout=delay_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            return not (done or eof_task.done() or reader.at_eof())
+
+        try:
+            # Fast whole-stream fragmented path (no per-frame barriers or per-frame delays).
+            if fragment and not any_barrier and all(f.delay_ms == 0.0 for f in frames_to_send):
+                full_sse = prefix_bytes + b"".join(f.data for f in frames_to_send)
+                wire_parts = [headers]
+                if full_sse:
+                    if close_delimited:
+                        wire_parts.append(full_sse)
+                    else:
+                        http_chunks = slice_with_mandatory_splits(
+                            full_sse,
+                            set(),
+                            seed=seed ^ 0x5A5A5A5A,
+                            min_step=1,
+                            max_step=max(19, max_chunk * 3),
+                        )
+                        for payload in http_chunks:
+                            wire_parts.append(encode_http_chunk(payload))
+                if should_abort:
+                    if abort_raw_bytes:
+                        wire_parts.append(abort_raw_bytes)
+                    elif abort_mid_chunk and not close_delimited:
+                        wire_parts.append(b'20\r\ndata: {"truncated"')
+                elif not close_delimited:
+                    wire_parts.append(FINAL_HTTP_CHUNK)
+
+                full_wire = b"".join(wire_parts)
+                slices = slice_with_mandatory_splits(
+                    full_wire,
+                    set(),
+                    seed=seed,
+                    min_step=min_chunk,
+                    max_step=max_chunk,
+                )
+                tracker.mark_entered()
+                delay_s = delay_ms / 1000.0
+                last_idx = len(slices) - 1
+                for idx, piece in enumerate(slices):
+                    if eof_task is not None and (eof_task.done() or reader.at_eof()):
+                        tracker.mark_aborted()
+                        return
+                    channel.write(piece)
+                    if not await drain_or_eof(is_terminal=(not should_abort and idx == last_idx)):
+                        tracker.mark_aborted()
+                        return
+                    if idx < last_idx:
+                        if delay_s > 0:
+                            if not await sleep_or_eof(delay_s):
+                                tracker.mark_aborted()
+                                return
+                        else:
+                            await asyncio.sleep(0)
+                if should_abort:
+                    tracker.mark_aborted()
+                else:
+                    tracker.mark_completed()
+                return
+
+            # Frame-by-frame path (supports barriers, per-frame delays, fragmentation, and aborts).
+            channel.write(headers)
+            if not await drain_or_eof():
+                tracker.mark_aborted()
+                return
+            tracker.mark_entered()
+
+            pending_prefix = prefix_bytes
+            for seq, frame in enumerate(frames_to_send):
+                if reader.at_eof() or (eof_task is not None and eof_task.done()):
+                    if gate is not None:
+                        gate.abandoned = True
+                    tracker.mark_aborted()
+                    return
+                wait_ms = frame.delay_ms if frame.delay_ms > 0.0 else (
+                    delay_ms if (seq > 0 and not fragment) else 0.0
+                )
+                if wait_ms > 0.0:
+                    if not await sleep_or_eof(wait_ms / 1000.0):
+                        if gate is not None:
+                            gate.abandoned = True
+                        tracker.mark_aborted()
+                        return
+
+                payload = pending_prefix + frame.data
+                pending_prefix = b""
+
+                if gate is not None:
+                    gate.register_sent(seq)
+
+                if payload:
+                    wire = payload if close_delimited else encode_http_chunk(payload)
+                    if fragment:
+                        frame_slices = slice_with_mandatory_splits(
+                            wire,
+                            set(),
+                            seed=seed + seq,
+                            min_step=min_chunk,
+                            max_step=max_chunk,
+                        )
+                        for idx, piece in enumerate(frame_slices):
+                            channel.write(piece)
+                            if not await drain_or_eof():
+                                if gate is not None:
+                                    gate.abandoned = True
+                                tracker.mark_aborted()
+                                return
+                            if idx + 1 < len(frame_slices) and delay_ms > 0.0:
+                                if not await sleep_or_eof(delay_ms / 1000.0):
+                                    if gate is not None:
+                                        gate.abandoned = True
+                                    tracker.mark_aborted()
+                                    return
+                    else:
+                        channel.write(wire)
+                        if not await drain_or_eof():
+                            if gate is not None:
+                                gate.abandoned = True
+                            tracker.mark_aborted()
+                            return
+
+                if gate is not None and frame_has_barrier[seq]:
+                    outcome = await gate.wait_ack(seq, step_timeout_s, reader)
+                    if outcome != "acked" or reader.at_eof():
+                        if outcome == "acked":
+                            gate.abandoned = True
+                        tracker.mark_aborted()
+                        return
+
+            if pending_prefix:
+                wire = pending_prefix if close_delimited else encode_http_chunk(pending_prefix)
+                channel.write(wire)
+                if not await drain_or_eof():
+                    tracker.mark_aborted()
+                    return
+
+            if should_abort:
+                if abort_raw_bytes:
+                    channel.write(abort_raw_bytes)
+                    await channel.drain()
+                elif abort_mid_chunk and not close_delimited:
+                    channel.write(b'20\r\ndata: {"truncated"')
+                    await channel.drain()
+                tracker.mark_aborted()
+                return
+
+            if not close_delimited:
+                channel.write(FINAL_HTTP_CHUNK)
+                if not await drain_or_eof(is_terminal=True):
+                    tracker.mark_aborted()
+                    return
+
+            if gate is not None:
+                gate.completed = True
+            tracker.mark_completed()
+        finally:
+            if eof_task is not None:
+                if not eof_task.done():
+                    eof_task.cancel()
+                await asyncio.gather(eof_task, return_exceptions=True)
+            if gate is not None:
+                gate.active = False
+                gate.owner_task = None
+                gate.owner_channel = None
+                if not gate.completed and not gate.timed_out:
+                    gate.abandoned = True
+                if not gate.completed:
+                    tracker.mark_aborted()
+
+    async def _scenario_bench_stream(
+            self,
+            reader: asyncio.StreamReader,
+            channel: ResponseChannel,
+            model: str,
+            params: ScenarioParams,
+            tracker: _DataStreamTracker,
+    ) -> None:
+        mode = params.get_str("x-mock-bench-mode", "mode", "clean") or "clean"
+        if mode not in {"clean", "pattern_rich"}:
+            raise ValueError(f"bench_stream mode must be 'clean' or 'pattern_rich', got {mode!r}")
+        seed = params.get_int("x-mock-seed", "seed", 20270301)
+        event_count = params.get_int(
+            "x-mock-event-count", "event_count", 64, minimum=1, maximum=100000
+        )
+        chunk_chars = params.get_int(
+            "x-mock-chunk-chars", "chunk_chars", 16, minimum=1, maximum=4096
+        )
+        pattern_every = params.get_int(
+            "x-mock-pattern-every", "pattern_every", 8, minimum=1, maximum=100000
+        )
+        interval_ms = params.get_float("x-mock-interval-ms", "interval_ms", 0.0, minimum=0.0)
+        initial_delay_ms = params.get_float(
+            "x-mock-initial-delay-ms", "initial_delay_ms", 0.0, minimum=0.0
+        )
+        stall_after_events = params.get_optional_int(
+            "x-mock-stall-after-events",
+            "stall_after_events",
+            None,
+            minimum=0,
+            maximum=event_count,
+        )
+        stall_ms = params.get_float("x-mock-stall-ms", "stall_ms", 0.0, minimum=0.0)
+        include_role = params.get_bool("x-mock-include-role", "include_role", True)
+        write_high = params.get_optional_int(
+            "x-mock-write-high-water", "write_high_water", None, minimum=1024, maximum=1048576
+        )
+        write_low = params.get_optional_int(
+            "x-mock-write-low-water", "write_low_water", None, minimum=0, maximum=1048576
+        )
+        if write_high is not None:
+            if write_low is None:
+                write_low = min(4096, write_high)
+            elif write_low > write_high:
+                raise ValueError("write_low_water must be <= write_high_water")
+
+        raw_patterns = params.get_list("patterns")
+        if raw_patterns is None:
+            patterns = DEFAULT_BENCH_PATTERNS
+        else:
+            if len(raw_patterns) > 4096:
+                raise ValueError("bench_stream accepts at most 4096 patterns")
+            checked: list[str] = []
+            for idx, pat in enumerate(raw_patterns):
+                if not isinstance(pat, str) or not pat:
+                    raise ValueError(f"patterns[{idx}] must be a non-empty string")
+                if len(pat.encode("utf-8")) > 1024:
+                    raise ValueError(f"patterns[{idx}] exceeds 1024 UTF-8 bytes")
+                checked.append(pat)
+            patterns = tuple(checked)
+
+        cache_key = (
+            mode,
+            seed,
+            event_count,
+            chunk_chars,
+            pattern_every,
+            include_role,
+            patterns,
+            model,
+        )
+        encoded_frames = self._bench_cache.get(cache_key)
+        if encoded_frames is None:
+            encoded_frames = build_bench_stream_chunks(
+                mode=mode,
+                seed=seed,
+                event_count=event_count,
+                chunk_chars=chunk_chars,
+                pattern_every=pattern_every,
+                include_role=include_role,
+                patterns=patterns,
+                model=model,
+            )
+            if len(self._bench_cache) >= MAX_BENCH_CACHE_ENTRIES:
+                self._bench_cache.clear()
+            self._bench_cache[cache_key] = encoded_frames
+
+        transport = channel.writer.transport
+        if transport is not None and write_high is not None and write_low is not None:
+            transport.set_write_buffer_limits(high=write_high, low=write_low)
+
+        tracker.mark_entered()
+        if initial_delay_ms > 0.0:
+            if await wait_delay_or_disconnect(reader, initial_delay_ms / 1000.0) != "elapsed":
+                tracker.mark_aborted()
+                return
+
+        channel.write(self._sse_chunked_headers())
+        await channel.drain()
+
+        eof_task = asyncio.create_task(_wait_for_eof(reader))
+
+        async def drain_or_eof(*, is_terminal: bool = False) -> bool:
+            if eof_task.done() or reader.at_eof():
+                return False
+            if (
+                write_high is not None
+                and transport is not None
+                and transport.get_write_buffer_size() >= write_high
+            ):
+                drain_task = asyncio.create_task(channel.drain())
+                try:
+                    done, _ = await asyncio.wait(
+                        {drain_task, eof_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if eof_task in done and drain_task not in done:
+                        drain_task.cancel()
+                        await asyncio.gather(drain_task, return_exceptions=True)
+                        return False
+                    await drain_task
+                finally:
+                    if not drain_task.done():
+                        drain_task.cancel()
+                    await asyncio.gather(drain_task, return_exceptions=True)
+            else:
+                await channel.drain()
+            if is_terminal:
+                return True
+            return not (eof_task.done() or reader.at_eof())
+
+        async def sleep_or_eof(delay_s: float) -> bool:
+            if eof_task.done() or reader.at_eof():
+                return False
+            if delay_s <= 0.0:
+                await asyncio.sleep(0)
+                return not (eof_task.done() or reader.at_eof())
+            done, _ = await asyncio.wait(
+                {eof_task},
+                timeout=delay_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            return not (done or eof_task.done() or reader.at_eof())
+
+        interval_s = interval_ms / 1000.0
+        stall_s = stall_ms / 1000.0
+        content_sent = 0
+        role_offset = 1 if include_role else 0
+        content_end_idx = role_offset + event_count
+        try:
+            if stall_after_events == 0 and stall_s > 0.0:
+                if not await sleep_or_eof(stall_s):
+                    tracker.mark_aborted()
+                    return
+
+            for idx, frame_chunk in enumerate(encoded_frames):
+                if eof_task.done() or reader.at_eof():
+                    tracker.mark_aborted()
+                    return
+                channel.write(frame_chunk)
+                if not await drain_or_eof():
+                    tracker.mark_aborted()
+                    return
+                if role_offset <= idx < content_end_idx:
+                    content_sent += 1
+                    if stall_after_events is not None and content_sent == stall_after_events and stall_s > 0.0:
+                        if not await sleep_or_eof(stall_s):
+                            tracker.mark_aborted()
+                            return
+                    if interval_s > 0.0 and content_sent < event_count:
+                        if not await sleep_or_eof(interval_s):
+                            tracker.mark_aborted()
+                            return
+
             channel.write(FINAL_HTTP_CHUNK)
             if not await drain_or_eof(is_terminal=True):
                 tracker.mark_aborted()
