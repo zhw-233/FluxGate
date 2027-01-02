@@ -12,6 +12,7 @@ namespace {
 using Json = nlohmann::json;
 constexpr std::string_view done = "[DONE]";
 constexpr std::size_t framing_bytes = std::string_view("data: \n\n").size();
+constexpr std::size_t max_escaped_scalar = 6;  // JSON control escape \u00XX.
 
 // A DOM alone loses duplicate keys. Check decoded names in each object before
 // building the DOM, including keys nested inside arrays or unknown fields.
@@ -344,24 +345,20 @@ void SseJsonRedactor::finish_stream(SseFramer::Status status) {
   }
 }
 
-bool SseJsonRedactor::pull_piece() {
-  if (piece_offset_ < piece_.size()) {
-    return true;
-  }
-  piece_.clear();
-  piece_offset_ = 0;
-  while (phase_ == Phase::Feed || phase_ == Phase::Flush) {
-    auto input = std::string_view(event_.input).substr(event_.offset);
-    const auto result = phase_ == Phase::Feed ? stream_.feed(input, piece_) : stream_.flush(piece_);
-    event_.offset = event_.input.size() - input.size();
+bool SseJsonRedactor::read_piece(StreamRedactor& stream, Phase& phase, std::size_t& offset,
+                                 std::string& piece) {
+  while (phase == Phase::Feed || phase == Phase::Flush) {
+    auto input = std::string_view(event_.input).substr(offset);
+    const auto result = phase == Phase::Feed ? stream.feed(input, piece) : stream.flush(piece);
+    offset = event_.input.size() - input.size();
     switch (result) {
       case StreamRedactor::Status::Output:
         return true;
       case StreamRedactor::Status::NeedMore:
-        phase_ = state_ == State::StreamingContent ? Phase::Idle : Phase::Flush;
+        phase = state_ == State::StreamingContent ? Phase::Idle : Phase::Flush;
         break;
       case StreamRedactor::Status::Done:
-        phase_ = Phase::Standalone;
+        phase = Phase::Standalone;
         break;
       case StreamRedactor::Status::RedactionError:
         status_ = Status::RedactionError;
@@ -369,6 +366,38 @@ bool SseJsonRedactor::pull_piece() {
     }
   }
   return false;
+}
+
+bool SseJsonRedactor::pull_piece() {
+  if (piece_offset_ < piece_.size()) {
+    return true;
+  }
+  piece_offset_ = 0;
+  return read_piece(stream_, phase_, event_.offset, piece_);
+}
+
+bool SseJsonRedactor::preflight_delta(std::size_t budget) {
+  // The first piece has already been pulled. Replay only the remaining input
+  // and any terminal flush, sharing the automaton and retaining one piece.
+  auto stream = stream_;
+  auto phase = phase_;
+  auto offset = event_.offset;
+  std::string piece;
+  std::string_view remaining = piece_;
+  for (;;) {
+    while (!remaining.empty()) {
+      const auto scalar = remaining.substr(0, redaction::scalar_width(remaining));
+      if (escaped_size(scalar) > budget) {
+        status_ = Status::EventOverflow;
+        return false;
+      }
+      remaining.remove_prefix(scalar.size());
+    }
+    if (!read_piece(stream, phase, offset, piece)) {
+      return status_ == Status::NeedMore;
+    }
+    remaining = piece;
+  }
 }
 
 SseJsonRedactor::Status SseJsonRedactor::pack_delta(std::string& out) {
@@ -381,13 +410,28 @@ SseJsonRedactor::Status SseJsonRedactor::pack_delta(std::string& out) {
   }
   auto budget = limit_ - overhead;
   auto& delta = event_.envelope["choices"][0]["delta"];
+  auto continuation_budget = budget;
+  if (event_.first_delta && budget < max_escaped_scalar && !piece_.empty()) {
+    continuation_budget += out.size();
+    if (delta.contains("role") || event_.envelope.contains("usage")) {
+      auto stripped = event_.envelope;
+      stripped["choices"][0]["delta"].erase("role");
+      stripped.erase("usage");
+      continuation_budget = limit_ - framing_bytes - stripped.dump().size();
+    }
+    if (continuation_budget < max_escaped_scalar && !preflight_delta(continuation_budget)) {
+      return status_;
+    }
+  }
   auto& text = delta["content"].get_ref<std::string&>();
   while (pull_piece()) {
     const auto remaining = std::string_view(piece_).substr(piece_offset_);
     const auto scalar = remaining.substr(0, redaction::scalar_width(remaining));
     const auto cost = escaped_size(scalar);
     if (cost > budget) {
-      if (text.empty()) {
+      // A first frame may carry only metadata, role or usage. Leave the
+      // scalar in the current piece for the stripped continuation frame.
+      if (text.empty() && cost > continuation_budget) {
         return Status::EventOverflow;
       }
       break;
@@ -405,6 +449,7 @@ SseJsonRedactor::Status SseJsonRedactor::pack_delta(std::string& out) {
   text.clear();
   delta.erase("role");
   event_.envelope.erase("usage");
+  event_.first_delta = false;
   event_.force_delta = false;
   return Status::Frame;
 }

@@ -550,6 +550,127 @@ TEST(SseJsonRedactorTest, OversizedMandatoryTerminalCannotReleaseHeldText) {
   expect_error(r, terminal, Status::EventOverflow);
 }
 
+TEST(SseJsonRedactorTest, UnsplittableScalarRejectsEntireFlushBeforeFirstFrame) {
+  for (auto mode : {fixed, aware}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    for (auto terminal : {done, usage, finish, std::string_view{}}) {
+      SCOPED_TRACE(terminal);
+      SseJsonRedactor r(compile({"pas😀word"}), mode, "***", 80);
+      ASSERT_TRUE(frames(r, content("pas😀")).empty());
+      if (terminal.empty()) {
+        r.finish_stream();
+        std::string frame;
+        EXPECT_EQ(r.next_frame(frame), Status::EventOverflow);
+        EXPECT_TRUE(frame.empty());
+      } else {
+        expect_error(r, terminal, Status::EventOverflow);
+      }
+    }
+    SseJsonRedactor multiple(compile({"pass😀word"}), mode, "***", 79);
+    ASSERT_TRUE(frames(multiple, content("pass😀")).empty());
+    expect_error(multiple, done, Status::EventOverflow);
+
+    // Feed can produce a full frame before flush reaches the held emoji.
+    SseJsonRedactor combined(compile({"😀z"}), mode, "***", 80);
+    expect_error(combined,
+                 make_data(R"({"choices":[{"delta":{"content":"pas😀"},"finish_reason":"stop"}]})"),
+                 Status::EventOverflow);
+  }
+}
+
+TEST(SseJsonRedactorTest, UnsplittableHeldScalarRejectsEntireNonterminalFeed) {
+  for (auto mode : {fixed, aware}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    SseJsonRedactor r(compile({"pas😀word"}), mode, "***", 80);
+    ASSERT_TRUE(frames(r, content("pas😀")).empty());
+    // Both envelopes serialize to 77 bytes without content. Fixed needs ten
+    // new bytes to release the entire prefix, so use compact 1e12 on input.
+    const auto next =
+        mode == aware
+            ? make_data(R"({"choices":[{"delta":{"content":"x"},"finish_reason":null,"index":0}]})")
+            : make_data(R"({"choices":[{"delta":{"content":"xxxxxxxxxx"}}],"n":1e12,"s":"...."})");
+    ASSERT_LE(next.size(), 80U);
+    auto envelope = payload(next);
+    envelope["choices"][0]["delta"]["content"] = "";
+    ASSERT_EQ(make_data(envelope.dump()).size(), 77U);
+    expect_error(r, next, Status::EventOverflow);
+  }
+}
+
+TEST(SseJsonRedactorTest, TightFeedDoesNotPreflightTextThatRemainsHeld) {
+  SseJsonRedactor r(compile({"pas😀word"}), fixed, "***", 80);
+  ASSERT_TRUE(frames(r, content("pas😀")).empty());
+  // Eight bytes still fit in fixed mode's ten-byte holdback. A later compact
+  // event can release them even though this envelope cannot carry the emoji.
+  ASSERT_TRUE(
+      frames(r,
+             make_data(R"({"choices":[{"delta":{"content":"x"},"finish_reason":null,"index":0}]})"))
+          .empty());
+  EXPECT_EQ(frames(r, content("0123456789")), std::vector<std::string>{content("pas😀x")});
+}
+
+TEST(SseJsonRedactorTest, FirstFrameExtrasCanPrecedeAnUnsplittableScalar) {
+  struct Example {
+    std::string input, first;
+    std::size_t limit;
+  };
+  for (const auto& [input, first, limit] : std::vector<Example>{
+           {make_data(R"({"choices":[{"delta":{"role":"assistant","content":"a"}}]})"),
+            make_data(R"({"choices":[{"delta":{"content":"","role":"assistant"}}]})"), 66},
+           {"id: a\n" + content("a"), "id: a\n" + content(""), 53},
+           {make_data(R"({"choices":[{"delta":{"content":"a"}}],"usage":{}})"),
+            make_data(R"({"choices":[{"delta":{"content":""}}],"usage":{}})"), 58},
+           {"id:\n" + content("a"), "id:\n" + content(""), 51}}) {
+    SCOPED_TRACE(input);
+    ASSERT_EQ(input.size(), limit);
+    for (auto mode : {fixed, aware}) {
+      SseJsonRedactor r(compile({"a"}), mode, "😀", limit);
+      const auto result = frames(r, input);
+      ASSERT_EQ(result.size(), 2U);
+      EXPECT_EQ(result[0], first);
+      EXPECT_EQ(result[0].size(), limit - 1);
+      EXPECT_EQ(result[1], content("😀"));
+      EXPECT_EQ(result[1].size(), 50U);
+    }
+  }
+}
+
+TEST(SseJsonRedactorTest, UnsplittableEscapeRejectsEvenTheMetadataFrame) {
+  for (auto mode : {fixed, aware}) {
+    for (const auto* replacement : {"\x01", "😀\x01", "x😀\x01"}) {
+      SseJsonRedactor r(compile({"a"}), mode, replacement, 51);
+      expect_error(r, "id:\n" + content("a"), Status::EventOverflow);
+    }
+  }
+}
+
+TEST(SseJsonRedactorTest, TightFlushExpandsNestedMatchesOneFrameAtATime) {
+  auto words = nested_words();
+  std::string held, replacement;
+  for (int i = 0; i < 16; ++i) {
+    held += "a!";
+  }
+  words.push_back(held + "?");  // Keep all starts unresolved in both modes.
+  for (int i = 0; i < 64; ++i) {
+    replacement += "😀";
+  }
+  const auto ac = compile(words);
+  for (auto mode : {fixed, aware}) {
+    SseJsonRedactor r(ac, mode, replacement, 81);
+    ASSERT_TRUE(frames(r, content(held)).empty());
+    r.finish_stream();
+    std::string frame;
+    for (int i = 0; i < 16; ++i) {
+      for (int j = 0; j < 65; ++j) {
+        ASSERT_EQ(r.next_frame(frame), Status::Frame);
+        ASSERT_LE(frame.size(), 81U);
+        ASSERT_EQ(text_of(frame), j == 64 ? "!" : "😀");
+      }
+    }
+    EXPECT_EQ(r.next_frame(frame), Status::Done);
+  }
+}
+
 TEST(SseJsonRedactorTest, RoleOnlyFitsWithoutSyntheticContentAndIndexUsesFullIntegerRange) {
   const auto role = make_data(R"({"choices":[{"delta":{"role":"assistant"}}]})");
   SseJsonRedactor r(compile({"password"}), aware, "***", role.size());

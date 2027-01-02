@@ -47,6 +47,7 @@ class SseJsonRedactor {
     std::size_t offset = 0;
     nlohmann::json envelope;
     nlohmann::json standalone;
+    bool first_delta = true;
     bool force_delta = false;
     bool metadata_on_delta = false;
   };
@@ -54,7 +55,9 @@ class SseJsonRedactor {
   bool prepare(std::string_view raw);
   bool prepare_choice(nlohmann::json chunk);
   void prepare_terminal(State next);
+  bool read_piece(StreamRedactor& stream, Phase& phase, std::size_t& offset, std::string& piece);
   bool pull_piece();
+  bool preflight_delta(std::size_t budget);
   Status pack_delta(std::string& out);
   Status emit(std::string& out);
 
