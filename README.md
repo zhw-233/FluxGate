@@ -4,7 +4,7 @@
 
 **C++20 LLM Streaming Gateway & Cross-Event Text Redaction**
 
-> **Project Status — Week 2 Complete (`002-lifecycle-backpressure`)**: Hardened single-threaded C++20 `Boost.Asio`/`Boost.Beast` HTTP/1.1 + SSE streaming proxy (`POST /v1/chat/completions`, `GET /healthz`, `GET /stats`) with exclusive `ResponseClaim` ownership, generation-guarded `RequestRead` / cumulative `FirstResponse` / `StreamIdle` / `DownstreamWrite` timeouts, nonblocking 1-byte `MSG_PEEK` client disconnect cancellation, per-API-key checked-integer RPM token bucket (O(1) bounded LRU) + global/per-key max in-flight admission control, idempotent `close_once()` teardown, deterministic fault-injection Mock upstream, and full Debug + ASan/UBSan + OpenAI SDK verification. Cross-event AC redaction and 4-group benchmarks are scheduled for Week 3 below.
+> **Project Status — Week 3 Capstone Complete (`003-ac-redaction-bench`)**: All three core milestones (`001-streaming-proxy`, `002-lifecycle-backpressure`, `003-ac-redaction-bench`) are implemented and verified under Debug, Release (`-O3`), ASan/UBSan, and official OpenAI Python SDK tests. FluxGate provides a single-threaded C++20 `Boost.Asio`/`Boost.Beast` HTTP/1.1 + SSE streaming gateway (`POST /v1/chat/completions`, `GET /healthz`, `GET /stats`) with exclusive `ResponseClaim` ownership, generation-guarded four-phase timeouts, nonblocking 1-byte `MSG_PEEK` client disconnect cancellation, per-API-key checked-integer RPM token bucket + global/per-key max in-flight admission control, compact startup-compiled cross-event Aho-Corasick text redaction (`fixed` vs `state-aware` `hold_depth[u]` on JSON-unescaped `choices[0].delta.content` with fail-closed envelope & UTF-8/size bounds), independent Python full-text differential testing (120 seeded fuzz cases), and a reproducible 4-group self-controlled benchmark suite ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 >
 > *Operational bounds*: `rpm_limit` and effective `rpm_burst` are validated against exact `60e9`-scaled `uint64_t` token capacity (`rpm_limit <= UINT64_MAX / 1e9`, `effective_burst <= UINT64_MAX / 60e9`); on `FirstResponse` timeout or shutdown, sockets, `active_connections`, `in_flight` slots, and unstarted request bodies are released immediately upon `close_once()`, while any OS-blocked `getaddrinfo()` DNS resolution thread finishes asynchronously (discarding its late result cleanly, though clean process exit waits for active resolver threads to finish).
 
@@ -20,8 +20,9 @@ FluxGate is designed around four verifiable systems engineering goals in modern 
 ## Project Documentation
 
 - Architecture, state machine, invariants, and scope boundaries: [docs/DESIGN.md](docs/DESIGN.md)
+- Reproducible 4-group Release (`-O3`) benchmark report: [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
 - AI & contributor engineering guardrails: [AGENTS.md](AGENTS.md)
-- Active milestone (Week 3): [specs/003-ac-redaction-bench/spec.md](specs/003-ac-redaction-bench/spec.md) & [tasks.md](specs/003-ac-redaction-bench/tasks.md) (Week 1 archived under [specs/001-streaming-proxy/](specs/001-streaming-proxy/spec.md), Week 2 archived under [specs/002-lifecycle-backpressure/](specs/002-lifecycle-backpressure/spec.md))
+- Milestone specifications: [specs/001-streaming-proxy/](specs/001-streaming-proxy/spec.md), [specs/002-lifecycle-backpressure/](specs/002-lifecycle-backpressure/spec.md), and [specs/003-ac-redaction-bench/](specs/003-ac-redaction-bench/spec.md) ([tasks.md](specs/003-ac-redaction-bench/tasks.md))
 
 ## Prerequisites
 
@@ -67,4 +68,4 @@ ctest --preset release
 - **Day 0 (Done)**: Repository skeleton, `DESIGN.md`, Week 1 spec, Homebrew/Ubuntu CMake presets, ASan/UBSan CI, toolchain smoke tests.
 - **Week 1 (`001-streaming-proxy`, Done)**: Single-threaded `io_context` HTTP/1.1 SSE streaming proxy, hard size limits, Python Mock upstream with lockstep delivery & random TCP fragmentation tests, OpenAI Python SDK verification.
 - **Week 2 (`002-lifecycle-backpressure`, Done)**: Hardened request state machine, `GET /stats` diagnostics, generation-guarded request-read / cumulative first-response / stream-idle / downstream-write timeouts, nonblocking 1-byte `MSG_PEEK` client disconnect detection, idempotent cleanup, checked-integer RPM + global/per-key max in-flight admission control, and automated fault-injection + FD recovery suite.
-- **Week 3 (`003-ac-redaction-bench`)**: Cross-event AC redaction on JSON-unescaped `delta.content`, fixed vs state-aware holdback experiment, Python full-text differential testing, 4-group self-controlled benchmark report, Linux ASan/UBSan CI.
+- **Week 3 (`003-ac-redaction-bench`, Done)**: Compact startup-compiled Aho-Corasick cross-event redaction on JSON-unescaped `choices[0].delta.content` (`fixed` vs `state-aware` `hold_depth[u]`), fail-closed WHATWG SSE/JSON state machine with strict outbound size bounds, `CloseReason::RedactionError`, independent Python full-text differential fuzz suite (120 seeded cases + barrier holdback contrast + adversarial fail-closed tests), and reproducible 4-group Release (`-O3`) benchmark report ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).

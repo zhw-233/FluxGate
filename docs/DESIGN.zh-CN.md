@@ -3,7 +3,7 @@
 [English](DESIGN.md) | **简体中文**
 
 **项目**：FluxGate —— C++20 大模型流式接入网关与跨事件文本脱敏  
-**状态**：第 2 周已完成（`001-streaming-proxy` 与 `002-lifecycle-backpressure` 已验收）
+**状态**：第 3 周收官完成（`001-streaming-proxy`、`002-lifecycle-backpressure` 与 `003-ac-redaction-bench` 已验收）
 
 ---
 

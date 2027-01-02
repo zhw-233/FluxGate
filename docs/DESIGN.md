@@ -3,7 +3,7 @@
 **English** | [简体中文](DESIGN.zh-CN.md)
 
 **Project**: FluxGate — C++20 LLM Streaming Gateway & Cross-Event Text Redaction  
-**Status**: Week 2 Complete (`001-streaming-proxy` & `002-lifecycle-backpressure` verified)
+**Status**: Week 3 Capstone Complete (`001-streaming-proxy`, `002-lifecycle-backpressure`, & `003-ac-redaction-bench` verified)
 
 ---
 
